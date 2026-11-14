@@ -123,7 +123,9 @@ Inbound labels are unique: they name an inbound both for people and for monitori
 - `critical: true` — a failure needs attention sooner than on other inbounds;
 - `outage: true` — known not to work, whatever the cause: monitoring stops reporting the failure and watches for recovery. Flags do not change what clients see; a warning mark for people stays part of the label.
 
-A client with `probe: true` is the monitoring probe: it receives every inbound (it must not set `inboundTags` or `abroadInboundTags`), each named by its label, even where an external link carries its own fragment. `GET /catalog/metrics` on the app's local HTTP bind (not published through nginx) exposes one `vpn_inbound_info{tag, name, node, provider, critical, outage}` series per inbound for Prometheus; `name` is the label, `node` the host of an own node, `provider` the external subscription name.
+`GET /catalog/metrics` on the app's local HTTP bind (not published through nginx) exposes one `vpn_inbound_info{tag, name, node, provider, critical, outage}` series per inbound for Prometheus; `name` is the label, `node` the host of an own node, `provider` the external subscription name.
+
+An inbound switched off on its panel (`enable: false`) gets no link in any subscription until it is switched back on.
 
 The app sends `Authorization: Bearer <token>` to `/panel/api/*` for every node request. Missing environment variables in JSON templates fail during startup, so token configuration errors are visible before the first API call.
 

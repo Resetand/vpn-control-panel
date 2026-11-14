@@ -135,14 +135,6 @@ class ClientRecord(StateModel):
     legacy_sub_id: str | None = Field(default=None, alias="legacySubId")
     inbound_tags: list[str] | None = Field(default=None, alias="inboundTags")
     abroad_inbound_tags: list[str] | None = Field(default=None, alias="abroadInboundTags")
-    # The monitoring probe: receives every inbound under its label, the name monitoring keys on.
-    probe: bool = _flag()
-
-    @model_validator(mode="after")
-    def validate_probe_tags(self) -> ClientRecord:
-        if self.probe and (self.inbound_tags is not None or self.abroad_inbound_tags is not None):
-            raise ValueError(f"clients[{self.id}] is a probe and receives every inbound; drop its inbound tag lists")
-        return self
 
     @field_validator("id", "telegram_id", "sub_id", "legacy_sub_id")
     @classmethod
@@ -296,8 +288,6 @@ def build_inbound_catalog(state: ControlPlaneState) -> dict[str, CatalogInbound]
 
 
 def effective_inbound_tags(state: ControlPlaneState, client: ClientRecord) -> list[str]:
-    if client.probe:
-        return list(build_inbound_catalog(state))
     if client.inbound_tags is not None:
         return list(client.inbound_tags)
     return list(state.default_client_inbound_tags)

@@ -201,9 +201,7 @@ class SubscriptionService:
                     # external-subscriptions file; an unresolved reference is silently skipped.
                     uri = resolve_reference(external_inbound.uri, resolved_inbounds)
                     if uri and uri.strip():
-                        # The probe must see the label verbatim; people keep an upstream fragment if it has one.
-                        apply_label = _relabel_fragment if client.probe else _ensure_fragment_label
-                        links.append(_normalize_link(apply_label(uri.strip(), external_inbound.label)))
+                        links.append(_normalize_link(_ensure_fragment_label(uri.strip(), external_inbound.label)))
                     continue
 
                 assert isinstance(catalog_inbound, NodeCatalogInbound)
@@ -248,7 +246,10 @@ class SubscriptionService:
         try:
             async with asyncio.timeout(self._node_fetch_timeout_seconds):
                 inbounds = await client.list_inbounds()
-                remark_by_inbound = {ib.id: str(ib.raw.get("remark") or "") for ib in inbounds}
+                # An inbound switched off on the panel serves nobody, so it gets no link.
+                remark_by_inbound = {
+                    ib.id: str(ib.raw.get("remark") or "") for ib in inbounds if ib.raw.get("enable") is not False
+                }
                 link_list = await client.get_client_links(email)
                 if not link_list:
                     for fallback_email in _fallback_client_emails(node, inbound):

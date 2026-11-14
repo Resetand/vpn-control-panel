@@ -270,25 +270,25 @@ async def test_external_link_fragment_is_kept_when_present(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_probe_client_gets_every_inbound_under_its_label(tmp_path: Path) -> None:
-    probe_email = client_email("probe")
-    service = service_with_fakes(
-        prepare_store(
-            tmp_path,
-            clients=[{"id": "probe", "probe": True}],
-            inbounds=[
-                {"label": "One", "nodeId": 1, "xuiInboundId": 1, "outage": True},
-                {"label": "External", "uri": "vless://external#Upstream name"},
-                {"label": "Two", "nodeId": 1, "xuiInboundId": 2},
-            ],
+async def test_inbound_disabled_on_the_panel_gets_no_link(tmp_path: Path) -> None:
+    class PanelWithDisabledInbound(FakeXuiClient):
+        async def list_inbounds(self) -> list[XuiInbound]:
+            inbounds = await super().list_inbounds()
+            for inbound in inbounds:
+                inbound.raw["enable"] = inbound.id != 2
+            return inbounds
+
+    service = SubscriptionService(
+        prepare_store(tmp_path),
+        public_base_url="https://resetand.my.id:2096/sub/",
+        node_client_factory=cast(
+            Any, lambda node: PanelWithDisabledInbound(node, {DEFAULT_EMAIL: [NODE_1_LINK_ONE, NODE_1_LINK_TWO]})
         ),
-        {(1, probe_email): [NODE_1_LINK_ONE, NODE_1_LINK_TWO]},
     )
 
-    subscription = await service.build("probe")
+    subscription = await service.build("123")
 
-    # Catalog order: node inbounds first, then external ones.
-    assert subscription.links == [NODE_1_LINK_ONE, NODE_1_LINK_TWO, "vless://external#External"]
+    assert subscription.links == [NODE_1_LINK_ONE, "vless://external#External"]
 
 
 @pytest.mark.asyncio
