@@ -7,7 +7,6 @@
       "basePath": "/change-me-panel-path/",
       "apiToken": "change-me-api-token-eu1",
       "scheme": "http",
-      "monitoring": false,
       "xuiFallbackClientEmail": "default",
       "inbounds": [
         {
@@ -24,7 +23,6 @@
       "basePath": "/change-me-panel-path/",
       "apiToken": "change-me-api-token-msk1",
       "scheme": "http",
-      "monitoring": false,
       "xuiFallbackClientEmail": "default",
       "inbounds": [
         {

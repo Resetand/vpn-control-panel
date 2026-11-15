@@ -42,12 +42,6 @@ REPORT_TELEGRAM_ENABLED=false
 REPORT_TELEGRAM_SCHEDULE="0 3 * * *"
 GEOFILES_UPDATE_ENABLED=false
 GEOFILES_UPDATE_SCHEDULE="0 3 * * *"
-VPN_MONITORING_ALERTS_ENABLED=false
-VPN_MONITORING_POLL_INTERVAL_SECONDS=30
-VPN_MONITORING_FAILURE_DURATION_SECONDS=60
-VPN_MONITORING_CPU_THRESHOLD_PERCENT=90
-VPN_MONITORING_RAM_THRESHOLD_PERCENT=90
-VPN_MONITORING_ALERT_COOLDOWN_SECONDS=3600
 VPN_TELEGRAM_BOT_TOKEN=replace-me
 VPN_TELEGRAM_ALLOWED_USER_IDS=123456789
 VPN_TELEGRAM_ALLOWED_CHAT_ID=
@@ -66,13 +60,11 @@ Telegram `/start` access is closed by default. Set `VPN_TELEGRAM_ALLOWED_CHAT_ID
 
 Every subscription also has an abroad variant at `<subscription route>abroad/<token>` (for example `/s/abroad/<token>`) for users who live outside Russia. It serves the same links but omits the Happ `routing` header, sends `routing-enable: false`, and appends ` (Abroad)` to the profile title, so all traffic goes through the chosen server. Legacy and unhashed tokens under the `abroad/` segment redirect to the canonical abroad URL. Telegram `/abroad` sends this link with the same access checks as `/start`; users should replace their current subscription with it rather than add it alongside. The abroad link serves its own inbound set: the client's `abroadInboundTags`, else the global `defaultClientAbroadInboundTags`, else `defaultClientInboundTags`. A client's regular `inboundTags` never apply to it. Provisioning and `make sync` create each client on both its regular and abroad inbounds.
 
-Telegram Bot API traffic goes direct by default. Set `VPN_TELEGRAM_PROXY_URL` to a `socks5://`, `socks4://` or `http://` proxy URL (credentials inline, for example `socks5://user:password@host.docker.internal:1080`) to send the bot, reports and monitoring alerts through it, for hosts where Telegram is blocked. The proxy resolves `api.telegram.org` itself. The app container maps `host.docker.internal` to the Docker host, so the proxy can run there; keep its port closed to the outside.
+Telegram Bot API traffic goes direct by default. Set `VPN_TELEGRAM_PROXY_URL` to a `socks5://`, `socks4://` or `http://` proxy URL (credentials inline, for example `socks5://user:password@host.docker.internal:1080`) to send the bot and reports through it, for hosts where Telegram is blocked. The proxy resolves `api.telegram.org` itself. The app container maps `host.docker.internal` to the Docker host, so the proxy can run there; keep its port closed to the outside.
 
 Telegram reports are disabled by default. Set `REPORT_TELEGRAM_ENABLED=true` and `REPORT_TELEGRAM_SCHEDULE` to a five-field crontab expression such as `0 3 * * *` to send an automatic full backup (see below) to every `VPN_TELEGRAM_ADMIN_IDS` user. The scheduler runs inside the app container started by `make up`.
 
 3x-UI geofiles updates are disabled by default. Set `GEOFILES_UPDATE_ENABLED=true` and `GEOFILES_UPDATE_SCHEDULE` to update geofiles on every configured node on a schedule. The job calls `panel/api/server/updateGeofile` and also tries `panel/api/custom-geo/update-all`; nodes that do not have the custom geofiles endpoint are skipped for that part. All app cron schedules are evaluated in UTC by the app container.
-
-Monitoring alerts are disabled by default. Set `VPN_MONITORING_ALERTS_ENABLED=true` to poll configured nodes through the 3x-UI status API and send Telegram admin alerts for sustained 3x-UI unavailability, Xray down state, high CPU, and high RAM. Defaults are a 30 second poll interval, 60 second sustained failure duration, 90 percent CPU/RAM thresholds, and a 1 hour cooldown for repeat alerts with the same node and event category. To opt a node out while monitoring is globally enabled, add `"monitoring": false` to that node in `data.json`.
 
 `VPN_SUBSCRIPTION_CERT_PATH` must point to a host directory containing:
 

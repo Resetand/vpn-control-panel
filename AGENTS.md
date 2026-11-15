@@ -17,7 +17,6 @@ src/vpn_control_plane/   — application source
   xui/                   — 3x-ui panel API client
   telegram/              — Telegram bot (aiogram)
   http/                  — FastAPI routes
-  monitoring/            — node health polling and alerting
   crons/                 — scheduled jobs (geofiles, reports)
   backup/                — backup assembly
 tests/                   — pytest test suite
@@ -82,4 +81,3 @@ make logs-local [SVC=app]            # follow logs
 
 **Subscription IDs have a migration path.** Clients have a live `subId` and an optional legacy ID; old URLs redirect to the canonical one rather than returning 404.
 
-**Monitoring uses a cooldown state machine.** An alert fires only after a condition persists past a configured threshold and won't repeat until a cooldown expires. State is in-memory and resets on restart.

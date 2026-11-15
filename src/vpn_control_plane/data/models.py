@@ -52,7 +52,6 @@ class NodeRecord(StateModel):
     api_token: Annotated[str, Field(min_length=1)] = Field(alias="apiToken")
     scheme: Literal["http", "https"] = "https"
     label: str | None = None
-    monitoring: bool = True
     xui_fallback_client_email: str | None = Field(default=None, alias="xuiFallbackClientEmail")
     inbounds: list[NodeInboundRecord] = Field(default_factory=list)
 

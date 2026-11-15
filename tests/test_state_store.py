@@ -9,7 +9,6 @@ import pytest
 from vpn_control_plane.data import (
     ClientRecord,
     ControlPlaneStore,
-    NodeRecord,
     StateValidationError,
     SubscriptionMetadata,
     effective_abroad_inbound_tags,
@@ -145,20 +144,6 @@ def test_provisioned_inbound_tags_cover_regular_and_abroad_sets(
     loaded = ControlPlaneStore(tmp_path / "data.json").load_state()
 
     assert provisioned_inbound_tags(loaded, loaded.clients[0]) == ["extra", "eu"]
-
-
-def test_node_monitoring_defaults_to_enabled() -> None:
-    node = NodeRecord.model_validate({"id": 1, "host": "node.example.test", "port": 443, "apiToken": "token"})
-
-    assert node.monitoring is True
-
-
-def test_node_monitoring_can_be_disabled() -> None:
-    node = NodeRecord.model_validate(
-        {"id": 1, "host": "node.example.test", "port": 443, "apiToken": "token", "monitoring": False}
-    )
-
-    assert node.monitoring is False
 
 
 def test_legacy_client_without_subscription_id_keeps_client_id_alias() -> None:
