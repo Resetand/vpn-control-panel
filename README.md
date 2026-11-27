@@ -194,6 +194,8 @@ Archives made before the per-part layout (`vpn-control-plane-backup.tar.gz`) hav
 
 Stop the old stack with `make stop`, then run `make start`. The first start imports the old `data.json`, its revisions and application results, and any persisted sessions and resolved feeds beside it. The legacy `VPN_HOST_DATA_FILE` setting still selects a custom source file. The migration keeps the original files and uses the existing `.env`. Once the new `latest.json` symlink exists, later starts use that configuration.
 
+Preserve file timestamps when copying an old installation. For an older feed cache without source fingerprints, the migration reuses entries fetched after the current configuration was written, from a source with a literal URL and filter. Other sources are fetched by the normal refresh job.
+
 If an empty or unversioned `data/latest.json` already exists alongside the legacy file, move it outside the destination before rerunning `make start`. If your legacy source itself is named `latest.json` and has its own legacy history, set `VPN_HOST_DATA_DIR` to a separate directory.
 
 ## Local stack

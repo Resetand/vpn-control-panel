@@ -6,14 +6,16 @@ import os
 import re
 import tempfile
 from collections.abc import Sequence
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from vpn_control_plane.data import ExternalSubscriptionRecord, ExternalSubscriptionRef, parse_external_subscription_ref
+from vpn_control_plane.data.configuration import ENV_TEMPLATE_RE
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,32 @@ class _CacheDocument(BaseModel):
 def source_fingerprint(source: ExternalSubscriptionRecord) -> str:
     definition = json.dumps([source.url, source.inbound_filter], ensure_ascii=False, separators=(",", ":"))
     return sha256(definition.encode()).hexdigest()
+
+
+def migrate_legacy_feed_cache(content: bytes, sources: object, *, config_mtime: float, cache_mtime: float) -> bytes:
+    """Bind only entries fetched while the stopped installation had this literal source definition."""
+    try:
+        payload = json.loads(content)
+        if not isinstance(payload, dict) or isinstance(payload.get("version"), int) or not isinstance(sources, list):
+            return content
+    except ValueError:
+        return content
+    document = _CacheDocument(sources={})
+    for raw in sources:
+        try:
+            source = ExternalSubscriptionRecord.model_validate(raw)
+            if any(ENV_TEMPLATE_RE.fullmatch(v) for v in (source.name, source.url, source.inbound_filter or "")):
+                continue
+            entries = TypeAdapter(list[ResolvedExternalInbound]).validate_python(payload.get(source.name))
+            for entry in entries:
+                fetched = datetime.fromisoformat(entry.updated_at)
+                if fetched.tzinfo is None or not config_mtime <= fetched.timestamp() <= cache_mtime:
+                    break
+            else:
+                document.sources[source.name] = _CachedSource(fingerprint=source_fingerprint(source), entries=entries)
+        except (ValueError, OverflowError, OSError):
+            continue
+    return (document.model_dump_json(by_alias=True, indent=2) + "\n").encode()
 
 
 class ResolvedInboundsStore:

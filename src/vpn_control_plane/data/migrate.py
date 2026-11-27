@@ -14,6 +14,7 @@ from pathlib import Path
 
 from vpn_control_plane.data.configuration import RawConfiguration, same_configuration
 from vpn_control_plane.data.files import RevisionFiles, encode_json, fsync_directory, write_atomic
+from vpn_control_plane.external_subscriptions.cache import migrate_legacy_feed_cache
 
 ADMIN_SESSIONS_FILE = Path("admin-sessions.sqlite3")
 EXTERNAL_SUBSCRIPTIONS_RESOLVED_FILE = Path("external_subscriptions.resolved.json")
@@ -61,8 +62,18 @@ def migrate_data(
             if match and int(match[1]) <= revision_id:
                 _import_bytes(files.history / receipt.name, receipt.read_bytes())
 
-        _import_sidecar(source.parent, destination, admin_sessions_file, database=True)
-        _import_sidecar(source.parent, destination, external_subscriptions_resolved_file)
+        if paths := _sidecar_paths(source.parent, destination, admin_sessions_file):
+            _import_database(*paths)
+        if paths := _sidecar_paths(source.parent, destination, external_subscriptions_resolved_file):
+            old_cache, new_cache = paths
+            config = _parse_object(source.read_bytes(), source)
+            content = migrate_legacy_feed_cache(
+                old_cache.read_bytes(),
+                config.get("externalSubscriptions", config.get("external_subscriptions")),
+                config_mtime=source.stat().st_mtime,
+                cache_mtime=old_cache.stat().st_mtime,
+            )
+            _import_bytes(new_cache, content)
         files.activate(revision_id, replace=False)
         return revision_id
 
@@ -167,29 +178,26 @@ def _import_bytes(path: Path, content: bytes) -> None:
         write_atomic(path, content, replace=False)
 
 
-def _import_sidecar(source: Path, destination: Path, relative: Path, *, database: bool = False) -> None:
+def _sidecar_paths(source: Path, destination: Path, relative: Path) -> tuple[Path, Path] | None:
     # Absolute paths refer to storage outside the relocated directory.
     if relative.is_absolute():
-        return
+        return None
     if relative == Path(".") or ".." in relative.parts:
         raise MigrationError("sidecar paths must stay within the data directory")
     if relative.parts[0] in (".history", "latest.json") or REVISION_NAME.fullmatch(relative.parts[0]):
         raise MigrationError(f"{relative}: sidecar path conflicts with configuration storage")
     old_path = source / relative
     if not old_path.is_file():
-        return
+        return None
     new_path = destination
     for part in relative.parts:
         new_path /= part
         if new_path.is_symlink():
             raise MigrationError(f"{new_path}: unexpected symbolic link")
     if new_path.exists() and new_path.samefile(old_path):
-        return
+        return None
     new_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if database:
-        _import_database(old_path, new_path)
-    else:
-        _import_bytes(new_path, old_path.read_bytes())
+    return old_path, new_path
 
 
 def _import_database(source: Path, destination: Path) -> None:

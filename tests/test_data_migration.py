@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -10,8 +11,9 @@ from typing import Any
 
 import pytest
 
-from vpn_control_plane.data import ControlPlaneStore
+from vpn_control_plane.data import ControlPlaneStore, ExternalSubscriptionRecord
 from vpn_control_plane.data.migrate import MigrationError, migrate_data
+from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
@@ -20,6 +22,40 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 
 def _metadata(revision: int) -> dict[str, Any]:
     return {"id": revision, "created_at": "2026-11-25T12:00:00+00:00", "actor": "Owner", "description": "Updated"}
+
+
+def test_migration_keeps_verified_legacy_feed_entries_available_offline(tmp_path: Path) -> None:
+    source = tmp_path / "data.json"
+    feeds = [
+        {"name": name, "url": url, "updateInterval": 60}
+        for name, url in [
+            ("current", "https://a.test/feed"),
+            ("changed", "https://b.test/feed"),
+            ("template", "${{ env.TEST_FEED_URL }}"),
+        ]
+    ]
+    _write_json(source, {"externalSubscriptions": feeds})
+    os.utime(source, (1000, 1000))
+    cache = tmp_path / "external_subscriptions.resolved.json"
+    entry = {"slug": "server", "label": "Server", "uri": "ss://fixture", "updatedAt": "1970-01-01T00:20:00+00:00"}
+    _write_json(
+        cache,
+        {
+            "current": [entry],
+            "template": [entry],
+            "deleted": [entry],
+            "changed": [{**entry, "updatedAt": "1970-01-01T00:10:00+00:00"}],
+        },
+    )
+    os.utime(cache, (1300, 1300))
+    target = tmp_path / "data"
+    migrate_data(source, target)
+    sources = [ExternalSubscriptionRecord.model_validate(s) for s in feeds]
+    stored = ResolvedInboundsStore(target / cache.name)
+    assert list(stored.load(sources)) == ["current"]
+    assert stored.load(sources)["current"][0].uri == "ss://fixture"
+    assert stored.load([sources[0].model_copy(update={"url": "https://other.test"})]) == {}
+    assert "version" not in json.loads(cache.read_bytes())
 
 
 def _legacy_revision(path: Path, revision: int, raw: dict[str, Any]) -> None:
