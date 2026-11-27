@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+
+import pytest
+
+from vpn_control_plane.config import Settings
 
 SCRIPT = Path("nginx/subscription-env.sh")
 TEMPLATE = Path("nginx/templates/subscription.conf.esh")
@@ -12,6 +17,7 @@ def run_subscription_env_script(
     *,
     legacy_routes: str = "/sub/",
     output_var: str = "VPN_SUBSCRIPTION_ROUTE_NORMALIZED",
+    admin_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cert_dir = Path("/tmp/vpn-control-plane-test-certs")
     return subprocess.run(
@@ -30,6 +36,7 @@ def run_subscription_env_script(
         check=False,
         capture_output=True,
         text=True,
+        env={**os.environ, **(admin_env or {})},
     )
 
 
@@ -79,3 +86,40 @@ def test_nginx_startup_helper_reports_missing_tls_files() -> None:
 
     assert result.returncode != 0
     assert f"certificate file is missing: {missing_dir}/fullchain.pem" in result.stderr
+
+
+def test_nginx_exposes_only_free_admin_prefix_with_legacy_routes() -> None:
+    result = run_subscription_env_script(
+        "/admin/current/",
+        legacy_routes='/sub/, "/admin-2/old/"',
+        output_var="VPN_ADMIN_PREFIX",
+    )
+    assert result.returncode == 0
+    assert result.stdout == "/admin-3"
+    template = TEMPLATE.read_text()
+    assert "location = ${VPN_ADMIN_PREFIX} " in template
+    assert "location ^~ ${VPN_ADMIN_PREFIX}/ " in template
+
+
+@pytest.mark.parametrize("path", ["/admin", "tenant/admin", " /tenant/admin/ "])
+def test_admin_ingress_and_app_agree_on_path(path: str) -> None:
+    env = {"VPN_ADMIN_PATH": path}
+    settings = Settings.model_validate({**env, "VPN_TELEGRAM_BOT_TOKEN": "token", "VPN_TELEGRAM_ADMIN_IDS": "1"})
+    result = run_subscription_env_script(admin_env=env, output_var="VPN_ADMIN_PREFIX")
+    assert result.returncode == 0
+    assert result.stdout == settings.admin_prefix == "/" + path.strip().strip("/")
+
+
+@pytest.mark.parametrize("path", ["/", "/bad//path", "/ops/../x", "/ops;$host", "/backup", "/s/panel", "/s"])
+def test_admin_ingress_rejects_invalid_and_overlapping_routes(path: str) -> None:
+    env = {"VPN_ADMIN_PATH": path, "VPN_SUBSCRIPTION_ROUTE": "/s/"}
+    assert run_subscription_env_script(admin_env=env).returncode != 0
+    with pytest.raises(ValueError):
+        _ = Settings.model_validate(
+            {**env, "VPN_TELEGRAM_BOT_TOKEN": "token", "VPN_TELEGRAM_ADMIN_IDS": "1"}
+        ).admin_prefix
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "two", "2096"])
+def test_admin_listener_requires_a_separate_valid_port(port: str) -> None:
+    assert run_subscription_env_script(admin_env={"VPN_ADMIN_PORT": port}).returncode != 0

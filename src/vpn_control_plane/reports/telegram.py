@@ -20,7 +20,6 @@ REPORT_CAPTION = (
 async def send_telegram_backup_report(settings: Settings, store: ControlPlaneStore, bot: Bot) -> None:
     backup = await build_full_backup(
         store.data_file,
-        store.load_nodes(),
         ssh_public_key=settings.backup_secrets_ssh_key,
         env_file=settings.backup_secrets_env_file,
         external_subscriptions_file=settings.external_subscriptions_resolved_path,

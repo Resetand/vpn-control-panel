@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Annotated
 
@@ -82,7 +83,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    data_file: Path = Field(default=Path("data.json"), validation_alias="VPN_DATA_FILE")
+    data_file: Path = Field(default=Path("data/latest.json"), validation_alias="VPN_DATA_FILE")
+    admin_path: str = Field(default="/admin", validation_alias="VPN_ADMIN_PATH")
+    admin_password_hash: SecretStr | None = Field(default=None, validation_alias="VPN_ADMIN_PASSWORD_HASH")
+    admin_sessions_file: Path = Field(
+        default=Path("admin-sessions.sqlite3"),
+        validation_alias="VPN_ADMIN_SESSIONS_FILE",
+    )
     subscription_route: str = Field(default="/s/", validation_alias="VPN_SUBSCRIPTION_ROUTE")
     subscription_legacy_routes: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["/sub/"],
@@ -188,6 +195,35 @@ class Settings(BaseSettings):
         )
 
     @property
+    def admin_prefix(self) -> str:
+        public_routes = (self.subscription_route, *self.subscription_legacy_routes)
+        prefix = self.admin_path
+        if prefix != "/admin":
+            if any(route.startswith(f"{prefix}/") or f"{prefix}/".startswith(route) for route in public_routes):
+                raise ValueError("VPN_ADMIN_PATH overlaps a subscription route")
+            return prefix
+        public_roots = {route.split("/")[1] for route in public_routes}
+        suffix = 2
+        while prefix[1:] in public_roots:
+            prefix = f"/admin-{suffix}"
+            suffix += 1
+        return prefix
+
+    @field_validator("admin_path")
+    @classmethod
+    def normalize_admin_path(cls, value: str) -> str:
+        path = value.strip().strip("/")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", path):
+            raise ValueError("VPN_ADMIN_PATH requires slash-separated letters, digits, hyphens or underscores")
+        if path.split("/")[0] in {"health", "backup", "catalog", "docs", "redoc", "openapi"}:
+            raise ValueError("VPN_ADMIN_PATH overlaps an application route")
+        return f"/{path}"
+
+    @property
     def external_subscriptions_resolved_path(self) -> Path:
         path = Path(self.external_subscriptions_resolved_file)
         return path if path.is_absolute() else self.data_file.parent / path
+
+    @property
+    def admin_sessions_path(self) -> Path:
+        return self.data_file.parent / self.admin_sessions_file

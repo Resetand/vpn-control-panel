@@ -6,16 +6,28 @@ services:
     env_file:
       - ${VPN_ENV_FILE:-.env}
     environment:
-      VPN_DATA_FILE: ${VPN_CONTAINER_DATA_FILE:-/app/data/data.json}
+      VPN_DATA_FILE: /app/data/latest.json
       BACKUP_INCLUDE_DIR: /app/backup-include
+      FORWARDED_ALLOW_IPS: "127.0.0.1,${VPN_COMPOSE_NETWORK_PREFIX:-172.30.94}.3"
+    networks:
+      default: {}
+      ingress:
+        ipv4_address: "${VPN_COMPOSE_NETWORK_PREFIX:-172.30.94}.2"
     extra_hosts:
       # Lets VPN_TELEGRAM_PROXY_URL point at a proxy running on the Docker host.
       - "host.docker.internal:host-gateway"
     ports:
       - "${VPN_HOST_HTTP_BIND:-127.0.0.1}:${VPN_HOST_HTTP_PORT:-8080}:8080"
     volumes:
-      - ${VPN_ENV_FILE:-.env}:/app/.env:ro
-      - ${VPN_HOST_DATA_DIR:-.}:/app/data
+      - type: bind
+        source: ${VPN_ENV_FILE:-.env}
+        target: /app/.env
+        read_only: true
+      - type: bind
+        source: ${VPN_HOST_DATA_DIR:-./data}
+        target: /app/data
+        bind:
+          create_host_path: false
       - ${BACKUP_INCLUDE_HOST_DIR:-./backup-include}:/app/backup-include:ro
     restart: unless-stopped
 
@@ -23,14 +35,18 @@ services:
     image: nginx:1.27-alpine
     depends_on:
       - app
+    networks:
+      ingress:
+        ipv4_address: "${VPN_COMPOSE_NETWORK_PREFIX:-172.30.94}.3"
+    ports:
+      - "${VPN_SUBSCRIPTION_PORT:-443}:${VPN_SUBSCRIPTION_PORT:-443}"
+      - "${VPN_ADMIN_PORT:-433}:${VPN_ADMIN_PORT:-433}"
     env_file:
       - ${VPN_ENV_FILE:-.env}
     entrypoint:
       - /bin/sh
       - -c
       - . /etc/nginx/subscription-env.sh && exec /docker-entrypoint.sh nginx -g 'daemon off;'
-    ports:
-      - "${VPN_SUBSCRIPTION_PORT:-443}:${VPN_SUBSCRIPTION_PORT:-443}"
     volumes:
       - ./nginx/templates/subscription.conf.esh:/etc/nginx/templates/default.conf.template:ro
       - ./nginx/subscription-env.sh:/etc/nginx/subscription-env.sh:ro
@@ -44,9 +60,23 @@ services:
     env_file:
       - ${VPN_ENV_FILE:-.env}
     environment:
-      VPN_DATA_FILE: ${VPN_CONTAINER_DATA_FILE:-/app/data/data.json}
+      VPN_DATA_FILE: /app/data/latest.json
     volumes:
       - .:/app
-      - ${VPN_HOST_DATA_DIR:-.}:/app/data
+      - type: bind
+        source: ${VPN_ENV_FILE:-.env}
+        target: /app/.env
+        read_only: true
+      - type: bind
+        source: ${VPN_HOST_DATA_DIR:-./data}
+        target: /app/data
     profiles:
       - dev
+
+# Fixed peer addresses let Uvicorn trust only the TLS proxy and survive separate container restarts.
+networks:
+  default: {}
+  ingress:
+    ipam:
+      config:
+        - subnet: "${VPN_COMPOSE_NETWORK_PREFIX:-172.30.94}.0/24"

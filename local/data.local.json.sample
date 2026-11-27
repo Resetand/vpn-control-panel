@@ -35,6 +35,8 @@
   ],
   "externalInbounds": [],
   "clients": [],
-  "defaultClientInboundTags": ["eu1-default", "msk1-default"],
-  "subscription": {}
+  "subscriptionTypes": {
+    "default": {"label": "Основная", "inboundTags": ["eu1-default", "msk1-default"]},
+    "abroad": {"label": "Abroad", "inboundTags": ["eu1-default", "msk1-default"], "profileTitle": "Abroad"}
+  }
 }

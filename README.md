@@ -22,12 +22,12 @@ Initialize files:
 make init
 ```
 
-This creates `.env` from `.env.sample`, auto-generates `BACKUP_HTTP_TOKEN`, and creates a missing `data.json` file.
+This creates `.env` from `.env.sample`, generates `BACKUP_HTTP_TOKEN`, and prepares `data/latest.json`. Follow the [upgrade steps](#upgrade-an-existing-installation) if the host already has a legacy configuration.
 
 Edit `.env`:
 
 ```bash
-VPN_HOST_DATA_FILE=./data.json
+VPN_HOST_DATA_DIR=./data
 VPN_HOST_HTTP_BIND=127.0.0.1
 VPN_HOST_HTTP_PORT=8080
 VPN_SUBSCRIPTION_ROUTE=/s/
@@ -50,19 +50,21 @@ VPN_DEFAULT_VLESS_FLOW=xtls-rprx-vision
 EU_3X_UI_NODE_API_TOKEN=replace-me
 ```
 
-`VPN_HOST_DATA_FILE` is the host-side data file path used by `make` commands. The Compose stack mounts the file's parent directory into the app container and reads `/app/data/<file-name>` so external atomic replacements of `data.json` are visible without restarting the app. Do not change the Compose volume back to a single-file bind mount, because Docker keeps that mount pinned to the old inode after `mv`/restore-style replacements.
+Compose mounts `VPN_HOST_DATA_DIR` at `/app/data` and reads `/app/data/latest.json`. Set `VPN_HOST_DATA_DIR` to a dedicated directory if you keep state elsewhere. The directory mount lets the container see changes to the active symlink. Keep `.env` outside that directory.
 
 The public subscription URL is derived from those endpoint values. New clients receive an unguessable random `subId`, so their public URL looks like `https://your-domain.example/sub/<subId>`. To preserve an existing public URL, set the same domain, port, and route that clients already use.
 
-For a breaking data-format cutover, stop the app, place the prepared new `data.json` in the project root, deploy this version, restart the app, then verify `/health`, a known subscription URL, `/backup`, and Telegram `/backup`. Public URL compatibility is preserved by client `subId` and `legacySubId` fields in `data.json`.
+For a data-format cutover, stop the app, load the prepared configuration with `make restore-data BACKUP=/path/to/data.json`, and start the app. Verify `/health`, a known subscription URL, `/backup`, and Telegram `/backup`. Preserve client `subId` and `legacySubId` fields to keep existing subscription URLs.
 
 Telegram `/start` access is closed by default. Set `VPN_TELEGRAM_ALLOWED_CHAT_ID` to require membership in a Telegram chat/channel, set `VPN_TELEGRAM_ALLOWED_USER_IDS=*` to allow everyone, or set `VPN_TELEGRAM_ALLOWED_USER_IDS` to a comma-separated allowlist of Telegram user IDs.
 
-Every subscription also has an abroad variant at `<subscription route>abroad/<token>` (for example `/s/abroad/<token>`) for users who live outside Russia. It serves the same links but omits the Happ `routing` header, sends `routing-enable: false`, and appends ` (Abroad)` to the profile title, so all traffic goes through the chosen server. Legacy and unhashed tokens under the `abroad/` segment redirect to the canonical abroad URL. Telegram `/abroad` sends this link with the same access checks as `/start`; users should replace their current subscription with it rather than add it alongside. The abroad link serves its own inbound set: the client's `abroadInboundTags`, else the global `defaultClientAbroadInboundTags`, else `defaultClientInboundTags`. A client's regular `inboundTags` never apply to it. Provisioning and `make sync` create each client on both its regular and abroad inbounds.
+Subscription types are configured in `subscriptionTypes`. Each type owns its ordered inbound tags and its complete delivery profile, including its announcement, title, support URL, update interval, user-info header and Happ settings. The admin panel starts on `default` («Основная»). A client can override a type's list through `subscriptionInbounds`; an absent key uses that type's list, and an empty list serves no connections. Provisioning and `make sync` use the union of the managed inbounds required by all types. Leave a type's routing field empty to omit Happ rules from that subscription. Telegram admin commands `/announce`, `/unannounce` and `/set_routing` edit the default type.
+
+Existing default and Abroad URLs keep their paths, e.g. `/s/<token>` and `/s/abroad/<token>`. Additional types use `/s/<token>?typeId=<id>`, including when deployed behind a legacy route prefix. Telegram `/abroad` issues the Abroad link when that type is configured. Older snapshots and backups are read with their original assignments, including the previous Abroad fallback. When edited, each type keeps its own effective settings.
 
 Telegram Bot API traffic goes direct by default. Set `VPN_TELEGRAM_PROXY_URL` to a `socks5://`, `socks4://` or `http://` proxy URL (credentials inline, for example `socks5://user:password@host.docker.internal:1080`) to send the bot and reports through it, for hosts where Telegram is blocked. The proxy resolves `api.telegram.org` itself. The app container maps `host.docker.internal` to the Docker host, so the proxy can run there; keep its port closed to the outside.
 
-Telegram reports are disabled by default. Set `REPORT_TELEGRAM_ENABLED=true` and `REPORT_TELEGRAM_SCHEDULE` to a five-field crontab expression such as `0 3 * * *` to send an automatic full backup (see below) to every `VPN_TELEGRAM_ADMIN_IDS` user. The scheduler runs inside the app container started by `make up`.
+Telegram reports are disabled by default. Set `REPORT_TELEGRAM_ENABLED=true` and `REPORT_TELEGRAM_SCHEDULE` to a five-field crontab expression such as `0 3 * * *` to send an automatic full backup (see below) to every `VPN_TELEGRAM_ADMIN_IDS` user. The scheduler runs inside the app container started by `make start`.
 
 3x-UI geofiles updates are disabled by default. Set `GEOFILES_UPDATE_ENABLED=true` and `GEOFILES_UPDATE_SCHEDULE` to update geofiles on every configured node on a schedule. The job calls `panel/api/server/updateGeofile` and also tries `panel/api/custom-geo/update-all`; nodes that do not have the custom geofiles endpoint are skipped for that part. All app cron schedules are evaluated in UTC by the app container.
 
@@ -73,11 +75,11 @@ fullchain.pem
 privkey.pem
 ```
 
-The bundled nginx container mounts that directory read-only and terminates TLS. It proxies only `VPN_SUBSCRIPTION_ROUTE` to the app; local operational routes such as `/backup` stay available through the app's local HTTP bind, not through public nginx.
+The bundled nginx container mounts that directory read-only and terminates TLS on separate subscription and admin ports. Operational routes such as `/backup` are served on the local app bind.
 
 If your JSON data uses `${{ env.VAR_NAME }}` templates, define those variables in `.env` too.
 
-3x-UI v3.0.0 or newer is required. Node integration uses only the 3x-UI API token from Settings -> Security -> API Token; username/password session login is not supported. Keep the token in `.env` and reference it from `data.json`:
+3x-UI v3.0.0 or newer is required. Node integration uses only the 3x-UI API token from Settings -> Security -> API Token; username/password session login is not supported. Keep the token in `.env` and reference it from the configuration:
 
 ```json
 {
@@ -93,17 +95,16 @@ If your JSON data uses `${{ env.VAR_NAME }}` templates, define those variables i
         {
           "tag": "eu-default",
           "label": "EU",
-          "xuiInboundId": 1,
+          "xuiInboundId": 1
         }
       ]
     }
   ],
   "externalInbounds": [],
   "clients": [],
-  "defaultClientInboundTags": ["eu-default"],
-  "subscription": {
-    "profileTitle": "My VPN",
-    "happProviderId": "optional-happ-proxy-provider-id",
+  "subscriptionTypes": {
+    "default": {"label": "Основная", "inboundTags": ["eu-default"], "profileTitle": "My VPN", "happProviderId": "optional-happ-proxy-provider-id"},
+    "abroad": {"label": "Abroad", "inboundTags": ["eu-default"], "profileTitle": "My VPN (Abroad)"}
   }
 }
 ```
@@ -112,8 +113,8 @@ When a subscription client is missing from an XUI inbound, `xuiFallbackClientEma
 
 Inbound labels are unique: they name an inbound both for people and for monitoring. Any inbound (node or external) may carry two optional flags that monitoring reads instead of guessing from addresses or names:
 
-- `critical: true` — a failure needs attention sooner than on other inbounds;
-- `outage: true` — known not to work, whatever the cause: monitoring stops reporting the failure and watches for recovery. Flags do not change what clients see; a warning mark for people stays part of the label.
+- `critical: true` marks a failure that needs attention sooner than failures on other inbounds.
+- `outage: true` marks a known outage. Monitoring stops reporting the failure and watches for recovery. Clients still see the same label.
 
 `GET /catalog/metrics` on the app's local HTTP bind (not published through nginx) exposes one `vpn_inbound_info{tag, name, node, provider, critical, outage}` series per inbound for Prometheus; `name` is the label, `node` the host of an own node, `provider` the external subscription name.
 
@@ -134,7 +135,7 @@ The archive `vpn-backup-<UTC time>.tar.gz` unpacks into one directory:
 ```text
 README.md         parts, their snapshot times, how to decrypt
 decrypt.sh        decrypts every part; finds the matching key in ~/.ssh or takes -i <key>
-control-plane/    manifest.txt, RESTORE.md, state.tar.gz.age (data.json, .env,
+control-plane/    manifest.txt, RESTORE.md, state.tar.gz.age (data.json, configuration-history/, .env,
                   external_subscriptions.resolved.json, nodes/<host>-<id>-x-ui.db and -xray-config.json)
 <other parts>/    the same three files, left by other services
 ```
@@ -143,29 +144,22 @@ Every part follows one contract: `manifest.txt` (key=value, no secrets; `created
 
 Other services on the host can ride along: set `BACKUP_INCLUDE_HOST_DIR` to a host directory where each service keeps its part, and everything under it is added to the archive verbatim. The app mounts it read-only and never interprets the files. Dot-prefixed entries are skipped, which lets a producer write a temp file and rename it; names the control plane uses itself are skipped too. Unset, the stack mounts an empty `./backup-include` and the archive has only the control-plane part.
 
-Restore data from backup, or edit `data.json` manually:
+Restore data from a backup archive or a decrypted `data.json`:
 
 ```bash
 make restore-data BACKUP=/path/to/data.tar.gz
 ```
 
-The archive should contain `data.json` at its root.
-Changes to `data.json` are loaded on the next request, bot command, or scheduled job; app restart is not required when the file is updated in place or atomically replaced.
-
-The project root must contain:
-
-```text
-data.json
-```
+The archive should contain `data.json` at its root. Configure the environment references in `.env` before restoring. Use `make restore-data BACKUP=/path/to/data.json` for a plain JSON file. Restoring a changed configuration creates a new revision and updates `data/latest.json`. The next request, bot command, or scheduled job reads that revision.
 
 Start the service:
 
 ```bash
-make up
+make start
 make logs
 ```
 
-`make up` starts both `app` and `nginx`. The nginx container validates the mounted certificate files, normalizes `VPN_SUBSCRIPTION_ROUTE`, and renders its config from `nginx/templates/subscription.conf.esh` at startup using the official nginx template entrypoint. The containers use `restart: unless-stopped`, so Docker starts them after server reboot. `VPN_HOST_HTTP_BIND=127.0.0.1` keeps the app's direct HTTP port local while nginx publishes the TLS subscription endpoint.
+`make start` starts both `app` and `nginx`. To run Compose directly, prepare the data first with `make init`, then use `docker compose up -d --build app nginx`. The nginx container validates the mounted certificate files, normalizes `VPN_SUBSCRIPTION_ROUTE`, and renders its config from `nginx/templates/subscription.conf.esh` at startup using the official nginx template entrypoint. The containers use `restart: unless-stopped`, so Docker starts them after server reboot. `VPN_HOST_HTTP_BIND=127.0.0.1` keeps the app's direct HTTP port local while nginx publishes the TLS subscription endpoint.
 
 Check health locally:
 
@@ -183,7 +177,7 @@ curl -H "Authorization: Bearer $BACKUP_HTTP_TOKEN" \
 
 For migration from an externally managed reverse proxy, configure `VPN_SUBSCRIPTION_DOMAIN`, `VPN_SUBSCRIPTION_PORT`, and `VPN_SUBSCRIPTION_ROUTE` to match the old public subscription URL, then switch traffic to the bundled nginx service.
 
-The HTTP backup contains only `data.json`. Keep Telegram tokens, 3x-UI API tokens, and other runtime secret values in `.env` and reference them from `data.json` with environment templates rather than writing raw secret values into the plain data archive.
+The HTTP backup contains only `data.json`, a standalone copy of the active revision. Keep Telegram tokens, 3x-UI API tokens, and other runtime secrets in `.env` and reference them from the configuration with environment templates.
 
 Create local backups from the shared backup flows:
 
@@ -196,9 +190,41 @@ make backup-secrets
 
 Archives made before the per-part layout (`vpn-control-plane-backup.tar.gz`) have `data.json` and the node files in the clear and `.env` in `env.encrypted`: `age -d -i ~/.ssh/id_ed25519 env.encrypted | tar -xzf -` writes `.env`.
 
+## Upgrade an existing installation
+
+Stop the old stack with `make stop`, then run `make start`. The first start imports the old `data.json`, its revisions and application results, and any persisted sessions and resolved feeds beside it. The legacy `VPN_HOST_DATA_FILE` setting still selects a custom source file. The migration keeps the original files and uses the existing `.env`. Once the new `latest.json` symlink exists, later starts use that configuration.
+
+If an empty or unversioned `data/latest.json` already exists alongside the legacy file, move it outside the destination before rerunning `make start`. If your legacy source itself is named `latest.json` and has its own legacy history, set `VPN_HOST_DATA_DIR` to a separate directory.
+
+## Local stack
+
+`make init-local` prepares `.env.local` and the initial `local/data/latest.json`. Fill in the test bot settings in `.env.local` and each node's host, port, base path and API token in the initial JSON. Then run `make init-local` to initialize the node databases and `make run-local` to start the stack.
+
+For an existing local stack, run `make stop-local` before the first `make run-local`. It migrates the old `data.local.json` and its history to `local/data/`. Node databases and certificates stay in `local/nodes/`.
+
+## Admin panel
+
+Open `https://<host>:433/admin/` to manage clients, subscriptions, nodes, external providers and configuration history. Set `VPN_ADMIN_PORT` and `VPN_ADMIN_PATH` in the Compose environment to change this address. The port must differ from `VPN_SUBSCRIPTION_PORT`. Paths may have multiple segments, for example `ops/admin`. Use a hostname covered by the existing TLS certificate and allow the admin TCP port in your firewall. Node.js is used only by the Docker build.
+
+If a current or legacy subscription route starts with `/admin/`, the panel uses the first free prefix in `/admin-2/`, `/admin-3/`, and so on. For example, a legacy route at `/admin/old/` moves the panel to `/admin-2/` when that prefix is free.
+
+1. Generate a unique password in your password manager. Run `docker compose run --rm --build --no-deps app vpn-admin-password-hash` and enter the password at the hidden prompts. With the local Python environment, use `uv run vpn-admin-password-hash`.
+2. Put the complete generated Argon2id value in the server's private environment file as `VPN_ADMIN_PASSWORD_HASH='<generated value>'`. Single quotes preserve literal dollar signs. Keep the environment file readable only by the operator.
+3. Run `make start` to load the hash and open the panel. With no valid hash, the admin API rejects login and public subscriptions continue to work.
+
+A session survives an application restart and expires after seven idle days or fourteen days from login. "Выйти" closes the current browser session. "Завершить все сеансы" revokes all devices. To recover access, generate a new hash and run `make start`. The newly loaded hash invalidates earlier sessions. The private session database lives beside the active JSON file by default.
+
+Full JSON snapshots are stored as `data/1.json`, `data/2.json`, and so on. The relative symlink `data/latest.json` points to the active snapshot. Revision metadata, the rebuildable index, and application results live under `data/.history/`. Use the admin panel or `make restore-data` to change the active configuration. The encrypted full backup includes the active JSON and revision snapshots.
+
+Edits across the catalog, clients and subscription settings share one tab-local draft. Review the combined diff and save once to create a single revision. Drag connection rows by their handles to set subscription order. Keyboard users can pick up a row with Space, move it with arrow keys and drop it with Space.
+
+In Compose, Uvicorn trusts forwarded HTTPS headers from the bundled nginx at its fixed bridge address. The dedicated ingress network defaults to `172.30.94.0/24`. If that range is in use, set `VPN_COMPOSE_NETWORK_PREFIX` to the first three octets of an available private /24 before starting. If deploying with another reverse proxy, forward the original Host including the port, overwrite the forwarded scheme and client address, and configure Uvicorn's `FORWARDED_ALLOW_IPS` with the trusted proxy address. Keep the backend HTTP port private.
+
+Deleting a client removes its subscription from the control plane. Existing exported keys can still work on 3x-ui or at an external provider. After saving, the panel shows the outcome for each node and provider it contacted. Reloading the page or restarting the app preserves this result. Retry applies the current revision without creating another version. A revision without a recorded outcome is shown as unverified.
+
 ## External subscriptions
 
-Reuse inbounds from an upstream subscription feed instead of pasting links by hand. Declare a feed in `data.json`:
+Reuse inbounds from an upstream subscription feed by declaring it in the configuration:
 
 ```json
 "externalSubscriptions": [
@@ -206,7 +232,7 @@ Reuse inbounds from an upstream subscription feed instead of pasting links by ha
 ]
 ```
 
-A background job (also runnable manually with `make resolve-external-subscriptions`) fetches each feed, keeps inbounds whose label matches the optional `inboundFilter` regex, and writes them to `external_subscriptions.resolved.json` (next to `data.json`) with an auto-generated `slug` per label (e.g. `🇳🇱 Netherlands, Extra Whitelist Delta` → `netherlands-extra-whitelist-delta`).
+A background job (also runnable manually with `make resolve-external-subscriptions`) fetches each feed, keeps inbounds whose label matches the optional `inboundFilter` regex, and writes them to `external_subscriptions.resolved.json` beside `latest.json`. It generates a `slug` from each label (e.g. `Netherlands, Extra Whitelist Delta` becomes `netherlands-extra-whitelist-delta`).
 
 Reference a resolved inbound from `externalInbounds` by putting `@<name>:<slug>` (exact) or `@<name>:~<regex>` (first match) in `uri`:
 
@@ -216,19 +242,18 @@ Reference a resolved inbound from `externalInbounds` by putting `@<name>:<slug>`
 ]
 ```
 
-The `tag`/`label` you set here are what clients see and reference; the upstream link is resolved at request time. If a reference doesn't match anything yet, that link is simply skipped — it never breaks the subscription.
+Clients see and reference the `tag` and `label` you set here. The app resolves the upstream link at request time and skips it if the reference has no match.
 
 ## Commands
 
 ```bash
-make init                         # create .env and missing data.json
+make init                         # create .env and prepare data/latest.json
 make resolve-external-subscriptions   # fetch external subscription feeds into the resolved file
-make restore-data BACKUP=file.tar.gz  # restore data archive into data.json
-make backup-data                  # create backup archive from data.json
+make restore-data BACKUP=file.tar.gz  # restore the active configuration
+make backup-data                  # archive the active configuration as data.json
 make backup-secrets               # create encrypted .env backup when SSH key is configured
-make up                           # build and start app + nginx
+make start                        # build and start app + nginx
 make logs                         # follow logs
-make ps                           # show containers
-make down                         # stop containers
+make stop                         # stop containers
 make clean                        # remove local build/test artifacts
 ```

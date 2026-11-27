@@ -10,11 +10,12 @@ from vpn_control_plane.catalog_metrics import CONTENT_TYPE as CATALOG_METRICS_CO
 from vpn_control_plane.catalog_metrics import render_inbound_info
 from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ControlPlaneStore
+from vpn_control_plane.data.subscription_types import ABROAD_SUBSCRIPTION_TYPE, DEFAULT_SUBSCRIPTION_TYPE
 from vpn_control_plane.subscription import (
-    ABROAD_PATH_SEGMENT,
     BuiltSubscription,
     SubscriptionService,
     UnknownSubscriptionClientError,
+    UnknownSubscriptionTypeError,
     render_subscription_by_accept,
 )
 
@@ -22,9 +23,11 @@ NEW_URL_HEADER = "new-url"
 PROVIDER_ID_HEADER = "providerid"
 
 
-def create_router(settings: Settings, store: ControlPlaneStore) -> APIRouter:
+def create_router(
+    settings: Settings, store: ControlPlaneStore, subscription_service: SubscriptionService | None = None
+) -> APIRouter:
     router = APIRouter()
-    subscription_service = _build_subscription_service(settings, store)
+    service = subscription_service or build_subscription_service(settings, store)
     legacy_routes = _legacy_subscription_routes(settings)
 
     @router.get("/health")
@@ -41,13 +44,13 @@ def create_router(settings: Settings, store: ControlPlaneStore) -> APIRouter:
     async def catalog_metrics() -> Response:
         return Response(render_inbound_info(store.load_state()), media_type=CATALOG_METRICS_CONTENT_TYPE)
 
-    async def respond(request: Request, sub_id: str, accept: str | None, *, abroad: bool) -> Response:
-        built_subscription = await _build_subscription_or_404(subscription_service, sub_id, abroad=abroad)
+    async def respond(request: Request, sub_id: str, accept: str | None, *, type_id: str) -> Response:
+        built_subscription = await _build_subscription_or_404(service, sub_id, type_id=type_id)
         should_update_url = _should_update_subscription_url(
             request.url.path,
             sub_id,
             built_subscription,
-            subscription_service,
+            service,
             legacy_routes,
         )
         if should_update_url and _accepts_html(accept):
@@ -61,26 +64,31 @@ def create_router(settings: Settings, store: ControlPlaneStore) -> APIRouter:
         )
         return response
 
-    async def subscription(request: Request, sub_id: str, accept: str | None = Header(default=None)) -> Response:
-        return await respond(request, sub_id, accept, abroad=False)
+    async def subscription(
+        request: Request,
+        sub_id: str,
+        accept: str | None = Header(default=None),
+        typeId: str = DEFAULT_SUBSCRIPTION_TYPE,
+    ) -> Response:
+        return await respond(request, sub_id, accept, type_id=typeId)
 
     async def abroad_subscription(
         request: Request,
         sub_id: str,
         accept: str | None = Header(default=None),
     ) -> Response:
-        return await respond(request, sub_id, accept, abroad=True)
+        return await respond(request, sub_id, accept, type_id=ABROAD_SUBSCRIPTION_TYPE)
 
     routes = _subscription_routes(settings)
     # Abroad routes go first: the catch-all {sub_id:path} would otherwise take "abroad/<token>" as a sub_id.
     for route in routes:
-        router.add_api_route(f"{route}{ABROAD_PATH_SEGMENT}/{{sub_id}}", abroad_subscription, methods=["GET"])
+        router.add_api_route(f"{route}{ABROAD_SUBSCRIPTION_TYPE}/{{sub_id}}", abroad_subscription, methods=["GET"])
     for route in routes:
         router.add_api_route(f"{route}{{sub_id:path}}", subscription, methods=["GET"])
     return router
 
 
-def _build_subscription_service(settings: Settings, store: ControlPlaneStore) -> SubscriptionService:
+def build_subscription_service(settings: Settings, store: ControlPlaneStore) -> SubscriptionService:
     token_salt = settings.subscription_token_salt.get_secret_value() if settings.subscription_token_salt else None
     return SubscriptionService(
         store,
@@ -114,11 +122,11 @@ async def _build_subscription_or_404(
     subscription_service: SubscriptionService,
     sub_id: str,
     *,
-    abroad: bool,
+    type_id: str,
 ) -> BuiltSubscription:
     try:
-        return await subscription_service.build(sub_id, abroad=abroad)
-    except UnknownSubscriptionClientError as exc:
+        return await subscription_service.build(sub_id, type_id=type_id)
+    except (UnknownSubscriptionClientError, UnknownSubscriptionTypeError) as exc:
         raise HTTPException(status_code=404, detail="subscription not found") from exc
 
 

@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
   "aiogram[proxy]>=3.20,<4",
+  "argon2-cffi==25.1.0",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
   "pillow>=10,<12",
@@ -31,6 +32,7 @@ dev = [
 
 [project.scripts]
 vpn-control-plane = "vpn_control_plane.app:main"
+vpn-admin-password-hash = "vpn_control_plane.http.admin_auth:print_password_hash"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vpn_control_plane"]

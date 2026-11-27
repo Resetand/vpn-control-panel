@@ -7,8 +7,15 @@ from typing import Any, cast
 
 import pytest
 
-from vpn_control_plane.data import ControlPlaneStore, NodeRecord
-from vpn_control_plane.provisioning import ProvisioningService, client_email, telegram_client_id
+from vpn_control_plane.data import ControlPlaneStore, NodeRecord, normalize_subscription_types
+from vpn_control_plane.provisioning import (
+    ProvisioningError,
+    ProvisioningService,
+    build_client_payload,
+    client_email,
+    compute_node_flow,
+    telegram_client_id,
+)
 from vpn_control_plane.xui import XuiClientInfo, XuiInbound
 
 JsonObject = dict[str, Any]
@@ -128,6 +135,9 @@ class FakeXuiClient:
             merged = sorted(set(existing.inbound_ids) | set(inbound_ids))
             self._clients[email] = XuiClientInfo(client=existing.client, inbound_ids=merged)
 
+    async def update_client(self, email: str, client: JsonObject) -> None:
+        self._clients[email] = XuiClientInfo(client=client, inbound_ids=self._clients[email].inbound_ids)
+
     async def close(self) -> None:
         self.closed = True
 
@@ -196,7 +206,7 @@ async def test_new_client_provisioning_adds_to_all_nodes_and_persists_record(tmp
 
 
 @pytest.mark.asyncio
-async def test_returning_client_skips_all_nodes_when_all_inbounds_present(tmp_path: Path) -> None:
+async def test_returning_client_reuses_existing_inbound_assignments(tmp_path: Path) -> None:
     store = prepare_store(tmp_path, clients=[{"id": "123", "comment": "Existing"}])
     email = client_email("123")
     initial = {
@@ -312,7 +322,7 @@ async def test_explicit_client_inbound_tags_restrict_provisioning_scope(tmp_path
     assert result.created == 1
     assert 1 not in clients  # node 1 not touched
     assert clients[2].add_calls[0][0]["email"] == client_email("123")
-    assert result.client.inbound_tags == ["personal"]
+    assert result.client.subscription_inbounds["default"] == ["personal"]
 
 
 @pytest.mark.asyncio
@@ -352,51 +362,59 @@ async def test_abroad_inbound_tags_are_provisioned_and_kept_on_the_record(tmp_pa
 
     assert clients[1].add_calls[0][1] == [1]
     assert clients[2].add_calls[0][1] == [2]
-    assert result.client.abroad_inbound_tags == ["abroad"]
-    assert store.load_state().clients[0].abroad_inbound_tags == ["abroad"]
+    assert result.client.subscription_inbounds["abroad"] == ["abroad"]
+    assert store.load_state().clients[0].subscription_inbounds["abroad"] == ["abroad"]
 
 
 @pytest.mark.asyncio
-async def test_vless_flow_applied_when_all_node_targets_are_tcp_vless(tmp_path: Path) -> None:
-    store = prepare_store(tmp_path, inbounds=[{"label": "One", "nodeId": 1, "xuiInboundId": 1}])
-    service = ProvisioningService(store, default_vless_flow="custom-flow")
+async def test_third_subscription_type_provisions_its_own_inbounds(tmp_path: Path) -> None:
+    state = normalize_subscription_types(
+        build_state(
+            clients=[{"id": "123", "inboundTags": [], "abroadInboundTags": []}],
+            inbounds=[
+                {"tag": "home", "label": "Home", "nodeId": 1, "xuiInboundId": 1},
+                {"tag": "work", "label": "Work", "nodeId": 2, "xuiInboundId": 2},
+            ],
+        )
+    )
+    state["subscriptionTypes"]["work"] = {"label": "Work", "inboundTags": ["work"]}
+    path = tmp_path / "data.json"
+    write_json(path, state)
+    store = ControlPlaneStore(path)
+    service, panels = service_with_fakes(store, {1: [inbound(1)], 2: [inbound(2)]})
 
-    # TCP vless → flow set
-    tcp_flow = service._compute_node_flow([inbound(1, "vless", network="tcp")])
+    result = await service.ensure_client("123", comment="Existing")
+
+    assert result.created == 1
+    assert 1 not in panels
+    assert panels[2].add_calls[0][1] == [2]
+
+
+def test_vless_flow_applied_when_all_node_targets_are_tcp_vless() -> None:
+    tcp_flow = compute_node_flow([inbound(1, "vless", network="tcp")], "custom-flow")
     assert tcp_flow == "custom-flow"
 
 
-@pytest.mark.asyncio
-async def test_vless_flow_empty_for_non_tcp_or_non_vless_inbounds(tmp_path: Path) -> None:
-    store = prepare_store(tmp_path, inbounds=[{"label": "One", "nodeId": 1, "xuiInboundId": 1}])
-    service = ProvisioningService(store, default_vless_flow="custom-flow")
-
-    ws_flow = service._compute_node_flow([inbound(1, "vless", network="ws")])
-    vmess_flow = service._compute_node_flow([inbound(1, "vmess")])
+def test_vless_flow_empty_for_non_tcp_or_non_vless_inbounds() -> None:
+    ws_flow = compute_node_flow([inbound(1, "vless", network="ws")], "custom-flow")
+    vmess_flow = compute_node_flow([inbound(1, "vmess")], "custom-flow")
     assert ws_flow == ""
     assert vmess_flow == ""
 
 
-@pytest.mark.asyncio
-async def test_vless_flow_empty_when_mixed_tcp_and_non_tcp_vless_on_same_node(tmp_path: Path) -> None:
-    store = prepare_store(tmp_path)
-    service = ProvisioningService(store, default_vless_flow="custom-flow")
-
-    mixed_flow = service._compute_node_flow(
+def test_vless_flow_empty_when_mixed_tcp_and_non_tcp_vless_on_same_node() -> None:
+    mixed_flow = compute_node_flow(
         [
             inbound(1, "vless", network="tcp"),
             inbound(2, "vless", network="ws"),
-        ]
+        ],
+        "custom-flow",
     )
     assert mixed_flow == ""
 
 
-@pytest.mark.asyncio
-async def test_client_payload_contains_required_fields_without_credentials(tmp_path: Path) -> None:
-    store = prepare_store(tmp_path)
-    service = ProvisioningService(store)
-
-    payload = service._build_client_payload(
+def test_client_payload_contains_required_fields_without_credentials() -> None:
+    payload = build_client_payload(
         client_id="456",
         sub_id="sub-xyz",
         comment="Test user",
@@ -427,3 +445,128 @@ async def test_concurrent_provisioning_for_same_client_is_serialized(tmp_path: P
     )
 
     assert len(clients[1].add_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_provisioning_keeps_admin_changes_saved_while_node_request_was_pending(tmp_path: Path) -> None:
+    store = prepare_store(
+        tmp_path,
+        clients=[{"id": "123", "comment": "Original", "telegram_id": "456", "sub_id": None}, {"id": "another"}],
+        inbounds=[{"label": "One", "nodeId": 1, "xuiInboundId": 1}],
+    )
+    request_started = asyncio.Event()
+    continue_request = asyncio.Event()
+
+    class PausedNode(FakeXuiClient):
+        async def get_client(self, email: str) -> XuiClientInfo | None:
+            request_started.set()
+            await continue_request.wait()
+            return await super().get_client(email)
+
+    node = PausedNode(store.load_nodes()[0], [inbound(1)])
+    service = ProvisioningService(
+        store, node_client_factory=lambda _: cast(Any, node), subscription_id_factory=lambda: SUBSCRIPTION_ID
+    )
+    issuing = asyncio.create_task(service.ensure_telegram_user(123, comment="Telegram name"))
+    await asyncio.wait_for(request_started.wait(), timeout=5)
+
+    admin_snapshot = store.snapshot()
+    draft = normalize_subscription_types(admin_snapshot.raw)
+    draft["clients"][0]["comment"] = "Owner comment"
+    draft["clients"].append({"id": "new"})
+    draft["subscriptionTypes"]["default"]["announce"] = "Maintenance"
+    store.commit(draft, expected_revision=admin_snapshot.revision.id, actor="Owner", description="Edit")
+    continue_request.set()
+    issued = await issuing
+
+    assert issued.client.comment == "Owner comment"
+    assert issued.client.telegram_id == "456"
+    assert issued.client.legacy_subscription_ids == {"123"}
+    assert store.snapshot().raw["clients"][0]["sub_id"] == SUBSCRIPTION_ID
+    assert [client.id for client in store.load_clients()] == ["123", "another", "new"]
+    assert store.load_state().subscription_types["default"].announce == "Maintenance"
+    assert [revision.actor for revision in store.list_revisions()] == ["Owner", "Telegram", "Система"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_issuance_keeps_subscription_id_and_revision(tmp_path: Path) -> None:
+    store = prepare_store(tmp_path, inbounds=[{"label": "One", "nodeId": 1, "xuiInboundId": 1}])
+    service, _ = service_with_fakes(store, {1: [inbound(1)]})
+    issued = await service.ensure_telegram_user(123, comment="Initial")
+    revision = store.snapshot().revision
+
+    repeated = await service.ensure_telegram_user(123, comment="Changed Telegram name")
+
+    assert repeated.client == issued.client
+    assert store.snapshot().revision == revision
+
+
+@pytest.mark.asyncio
+async def test_issuance_reconciles_assignments_changed_during_panel_call(tmp_path: Path) -> None:
+    store = prepare_store(
+        tmp_path,
+        inbounds=[
+            {"tag": "a", "label": "A", "nodeId": 1, "xuiInboundId": 1},
+            {"tag": "b", "label": "B", "nodeId": 2, "xuiInboundId": 2},
+        ],
+    )
+    snapshot = store.snapshot()
+    draft = normalize_subscription_types(snapshot.raw)
+    draft["subscriptionTypes"]["default"]["inboundTags"] = ["a"]
+    draft["subscriptionTypes"]["abroad"]["inboundTags"] = []
+    store.commit(draft, expected_revision=snapshot.revision.id, actor="Owner", description="Select A")
+    adding = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausedNode(FakeXuiClient):
+        async def add_client(self, client: JsonObject, inbound_ids: list[int]) -> None:
+            adding.set()
+            await resume.wait()
+            await super().add_client(client, inbound_ids)
+
+    a, b = store.load_nodes()
+    panels = {a.id: PausedNode(a, [inbound(1)]), b.id: FakeXuiClient(b, [inbound(2)])}
+    service = ProvisioningService(store, node_client_factory=lambda node: cast(Any, panels[node.id]))
+
+    issued = asyncio.create_task(service.ensure_telegram_user(123, comment="Fixture"))
+    try:
+        await asyncio.wait_for(adding.wait(), timeout=5)
+        current = store.snapshot()
+        current.raw["subscriptionTypes"]["default"]["inboundTags"] = ["b"]
+        store.commit(current.raw, expected_revision=current.revision.id, actor="Owner", description="Select B")
+    finally:
+        resume.set()
+    result = await issued
+
+    configured = await panels[b.id].get_client("123")
+    assert configured is not None
+    assert configured.inbound_ids == [2]
+    assert configured.client["subId"] == result.client.effective_sub_id
+
+
+@pytest.mark.asyncio
+async def test_retry_keeps_subscription_identity_after_partial_provisioning(tmp_path: Path) -> None:
+    store = prepare_store(tmp_path)
+    available = False
+
+    class IntermittentNode(FakeXuiClient):
+        async def add_client(self, client: JsonObject, inbound_ids: list[int]) -> None:
+            if not available:
+                raise ProvisioningError("Panel unavailable")
+            await super().add_client(client, inbound_ids)
+
+    a, b = store.load_nodes()
+    panels = {a.id: FakeXuiClient(a, [inbound(1)]), b.id: IntermittentNode(b, [inbound(2)])}
+    service = ProvisioningService(store, node_client_factory=lambda node: cast(Any, panels[node.id]))
+    with pytest.raises(ProvisioningError):
+        await service.ensure_telegram_user(123, comment="Fixture")
+    partial = await panels[a.id].get_client("123")
+    assert partial is not None
+
+    available = True
+    restarted = ProvisioningService(store, node_client_factory=lambda node: cast(Any, panels[node.id]))
+    result = await restarted.ensure_telegram_user(123, comment="Fixture")
+    configured = await panels[b.id].get_client("123")
+
+    assert configured is not None
+    assert configured.client["subId"] == partial.client["subId"] == result.client.effective_sub_id

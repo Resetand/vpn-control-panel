@@ -7,6 +7,7 @@ import json
 import tarfile
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -17,7 +18,7 @@ from pydantic import SecretStr
 import vpn_control_plane.backup.secrets as backup_secrets
 from vpn_control_plane.backup import build_data_backup
 from vpn_control_plane.config import Settings
-from vpn_control_plane.data import ClientRecord, ControlPlaneStore
+from vpn_control_plane.data import ClientRecord, ControlPlaneStore, subscription_metadata
 from vpn_control_plane.provisioning import ProvisioningResult
 from vpn_control_plane.subscription import SubscriptionService, build_public_subscription_token
 from vpn_control_plane.telegram.bot import (
@@ -366,6 +367,18 @@ async def test_abroad_provisions_allowed_user_and_sends_abroad_url(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_abroad_without_configured_type_does_not_issue_a_link(tmp_path: Path) -> None:
+    provisioning = FakeProvisioning()
+    bot_services = services(tmp_path, provisioning)
+    write_json(tmp_path / "data.json", {"subscriptionTypes": {"default": {"label": "Основная", "inboundTags": []}}})
+    message = FakeMessage("/abroad", 100)
+    await handle_abroad(cast(Any, message), bot_services)
+    assert provisioning.telegram_calls == []
+    assert message.photos == []
+    assert "недоступен" in message.answers[-1]["text"]
+
+
+@pytest.mark.asyncio
 async def test_abroad_denies_unauthorized_user_without_provisioning(tmp_path: Path) -> None:
     provisioning = FakeProvisioning()
     message = FakeMessage("/abroad", 999)
@@ -488,14 +501,58 @@ async def test_issue_without_comment_uses_safe_default(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_announce_and_unannounce_mutate_subscription_metadata(tmp_path: Path) -> None:
+async def test_announce_and_unannounce_only_change_the_default_subscription(tmp_path: Path) -> None:
     bot_services = services(tmp_path)
+    write_json(
+        bot_services.store.data_file,
+        {
+            "subscriptionTypes": {
+                "default": {"label": "Основная", "inboundTags": []},
+                "abroad": {"label": "Abroad", "inboundTags": [], "announce": "Travel notice"},
+                "work": {"label": "Work", "inboundTags": [], "announce": "Internal notice"},
+            }
+        },
+    )
 
     await handle_announce(cast(Any, FakeMessage("/announce Maintenance tonight", 1)), bot_services)
-    assert bot_services.store.load_subscription().announce == "Maintenance tonight"
+    state = bot_services.store.load_state()
+    assert {type_id: profile.announce for type_id, profile in state.subscription_types.items()} == {
+        "default": "Maintenance tonight",
+        "abroad": "Travel notice",
+        "work": "Internal notice",
+    }
 
     await handle_unannounce(cast(Any, FakeMessage("/unannounce", 1)), bot_services)
-    assert bot_services.store.load_subscription().announce is None
+    state = bot_services.store.load_state()
+    assert {type_id: profile.announce for type_id, profile in state.subscription_types.items()} == {
+        "default": None,
+        "abroad": "Travel notice",
+        "work": "Internal notice",
+    }
+    assert [revision.actor for revision in bot_services.store.list_revisions()] == ["Telegram", "Telegram", "Система"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_announcement_can_wait_for_disk_without_blocking_other_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot_services = services(tmp_path)
+    started, release = Event(), Event()
+    update = bot_services.store.update_subscription
+
+    def wait_for_disk(*args: Any, **kwargs: Any) -> None:
+        started.set()
+        release.wait(timeout=2)
+        update(*args, **kwargs)
+
+    monkeypatch.setattr(bot_services.store, "update_subscription", wait_for_disk)
+    task = asyncio.create_task(handle_announce(cast(Any, FakeMessage("/announce Waiting", 1)), bot_services))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        assert not task.done()
+    finally:
+        release.set()
+        await task
 
 
 @pytest.mark.asyncio
@@ -504,7 +561,7 @@ async def test_announce_is_admin_only_and_requires_text(tmp_path: Path) -> None:
     non_admin_message = FakeMessage("/announce No", 100)
 
     await handle_announce(cast(Any, non_admin_message), bot_services)
-    assert bot_services.store.load_subscription().announce is None
+    assert subscription_metadata(bot_services.store.load_state(), "default").announce is None
     assert non_admin_message.answers == [{"text": "Доступ запрещен.", "kwargs": {}}]
 
     admin_message = FakeMessage("/announce", 1)
@@ -560,15 +617,26 @@ async def test_backup_sends_encrypted_archive_when_ssh_key_is_configured(
 async def test_set_routing_is_admin_only_and_persists_valid_routing(tmp_path: Path) -> None:
     bot_services = services(tmp_path)
     routing = valid_routing()
+    work_routing = routing.replace("/onadd/", "/add/")
+    write_json(
+        bot_services.store.data_file,
+        {
+            "subscriptionTypes": {
+                "default": {"label": "Основная", "inboundTags": []},
+                "work": {"label": "Work", "inboundTags": [], "routing": work_routing},
+            }
+        },
+    )
     non_admin_message = FakeMessage(f"/set-routing {routing}", 100)
     admin_message = FakeMessage(f"/set-routing {routing}", 1)
 
     await handle_set_routing(cast(Any, non_admin_message), bot_services)
-    assert bot_services.store.load_subscription().routing is None
+    assert subscription_metadata(bot_services.store.load_state(), "default").routing is None
     assert non_admin_message.answers == [{"text": "Доступ запрещен.", "kwargs": {}}]
 
     await handle_set_routing(cast(Any, admin_message), bot_services)
-    assert bot_services.store.load_subscription().routing == routing
+    assert subscription_metadata(bot_services.store.load_state(), "default").routing == routing
+    assert subscription_metadata(bot_services.store.load_state(), "work").routing == work_routing
     assert admin_message.answers == [{"text": "Routing обновлен.", "kwargs": {}}]
 
 
@@ -581,7 +649,7 @@ async def test_set_routing_rejects_missing_or_invalid_routing_without_mutating_s
     await handle_set_routing(cast(Any, missing_message), bot_services)
     await handle_set_routing(cast(Any, invalid_message), bot_services)
 
-    assert bot_services.store.load_subscription().routing is None
+    assert subscription_metadata(bot_services.store.load_state(), "default").routing is None
     assert missing_message.answers == [
         {"text": "Укажите routing строку: /set_routing happ://routing/onadd/<base64-json>", "kwargs": {}}
     ]

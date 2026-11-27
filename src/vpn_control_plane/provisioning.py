@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from httpx import HTTPError
+
 from vpn_control_plane.data import (
     ClientRecord,
+    ControlPlaneState,
     ControlPlaneStore,
+    ExternalCatalogInbound,
     NodeCatalogInbound,
     NodeRecord,
     build_inbound_catalog,
     provisioned_inbound_tags,
 )
-from vpn_control_plane.xui import XuiInbound, XuiNodeClient
+from vpn_control_plane.xui import XuiClientInfo, XuiError, XuiInbound, XuiNodeClient, XuiNodeEndpoint
 
 
 class ProvisioningError(RuntimeError):
@@ -23,6 +28,8 @@ class ProvisioningError(RuntimeError):
 
 JsonObject = dict[str, Any]
 SUBSCRIPTION_ID_BYTES = 18
+MAX_PROVISIONING_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,109 @@ def generate_subscription_id() -> str:
     return secrets.token_urlsafe(SUBSCRIPTION_ID_BYTES)
 
 
+def node_connection(node: NodeRecord) -> tuple[XuiNodeEndpoint, str]:
+    return XuiNodeEndpoint.from_node(node), node.api_token
+
+
+def client_panel_fields(record: ClientRecord) -> tuple[str, str, int | None]:
+    return record.effective_sub_id, record.comment, effective_telegram_id(record)
+
+
+def client_node_targets(
+    state: ControlPlaneState,
+    record: ClientRecord,
+    catalog: dict[str, NodeCatalogInbound | ExternalCatalogInbound],
+) -> list[tuple[NodeRecord, list[int]]]:
+    targets: dict[int, tuple[NodeRecord, dict[int, None]]] = {}
+    for tag in provisioned_inbound_tags(state, record):
+        entry = catalog[tag]
+        if isinstance(entry, NodeCatalogInbound):
+            _, ids = targets.setdefault(entry.node.id, (entry.node, {}))
+            ids[entry.inbound.xui_inbound_id] = None
+    return [(node, list(ids)) for node, ids in targets.values()]
+
+
+def _target_signature(
+    targets: list[tuple[NodeRecord, list[int]]],
+) -> dict[int, tuple[tuple[XuiNodeEndpoint, str], frozenset[int]]]:
+    return {node.id: (node_connection(node), frozenset(ids)) for node, ids in targets}
+
+
+@dataclass(frozen=True)
+class ClientReconciliation:
+    created: bool = False
+    updated: bool = False
+    attached: int = 0
+
+
+async def reconcile_panel_client(
+    client: XuiNodeClient,
+    record: ClientRecord,
+    target_ids: list[int],
+    inbounds_by_id: dict[int, XuiInbound],
+    existing: XuiClientInfo | None,
+    *,
+    default_vless_flow: str,
+    dry_run: bool = False,
+) -> ClientReconciliation:
+    missing_inbounds = [inbound_id for inbound_id in target_ids if inbound_id not in inbounds_by_id]
+    if missing_inbounds:
+        raise ProvisioningError(f"inbound(s) {missing_inbounds} not found")
+
+    email = client_email(record.id)
+    sub_id, comment, telegram_id = client_panel_fields(record)
+    if existing is None:
+        flow = compute_node_flow([inbounds_by_id[i] for i in target_ids], default_vless_flow)
+        payload = build_client_payload(
+            client_id=record.id, sub_id=sub_id, comment=comment, telegram_id=telegram_id, flow=flow
+        )
+        if dry_run:
+            logger.info("[dry-run] create client %s on inbounds %s", email, target_ids)
+            return ClientReconciliation(created=True)
+        try:
+            await client.add_client(payload, target_ids)
+        except (XuiError, HTTPError):
+            # A concurrent sync or an unacknowledged request may already have created it.
+            existing = await client.get_client(email)
+            if existing is None:
+                raise
+        else:
+            return ClientReconciliation(created=True)
+
+    updated = (
+        str(existing.client.get("comment") or "") != comment
+        or str(existing.client.get("subId") or "") != sub_id
+        or (telegram_id is not None and _as_int(existing.client.get("tgId")) != telegram_id)
+    )
+    if updated:
+        payload = {**existing.client, "comment": comment, "subId": sub_id}
+        if telegram_id is not None:
+            payload["tgId"] = telegram_id
+        if dry_run:
+            logger.info("[dry-run] update client %s", email)
+        else:
+            await client.update_client(email, payload)
+
+    attached = set(existing.inbound_ids)
+    missing = [inbound_id for inbound_id in target_ids if inbound_id not in attached]
+    if missing:
+        if dry_run:
+            logger.info("[dry-run] attach client %s to inbounds %s", email, missing)
+        else:
+            await client.attach_client(email, missing)
+    return ClientReconciliation(updated=updated, attached=len(missing))
+
+
+def _as_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().removeprefix("-").isdecimal():
+        return int(value)
+    return None
+
+
 class ProvisioningService:
     def __init__(
         self,
@@ -123,12 +233,12 @@ class ProvisioningService:
         client_id = telegram_client_id(telegram_user_id)
         telegram_id = telegram_id_for_client_id(client_id)
         display_comment = f"{comment} (@{username})" if username else comment
-        return await self.ensure_client(client_id, comment=display_comment, telegram_id=telegram_id)
+        return await self.ensure_client(client_id, comment=display_comment, telegram_id=telegram_id, actor="Telegram")
 
     async def issue_manual_client(self, *, comment: str) -> ProvisioningResult:
-        state = self._store.load_state()
+        state = await asyncio.to_thread(self._store.load_state)
         client_id = generate_manual_client_id({client.id for client in state.clients})
-        return await self.ensure_client(client_id, comment=comment, telegram_id=None)
+        return await self.ensure_client(client_id, comment=comment, telegram_id=None, actor="Telegram")
 
     async def ensure_client(
         self,
@@ -136,13 +246,14 @@ class ProvisioningService:
         *,
         comment: str = "",
         telegram_id: int | None = None,
+        actor: str = "Система",
     ) -> ProvisioningResult:
         client_id = client_id.strip()
         if not client_id:
             raise ProvisioningError("client ID must not be empty")
 
         async with await self._client_lock(client_id):
-            return await self._ensure_client_locked(client_id, comment=comment, telegram_id=telegram_id)
+            return await self._ensure_client_locked(client_id, comment=comment, telegram_id=telegram_id, actor=actor)
 
     async def _client_lock(self, client_id: str) -> asyncio.Lock:
         async with self._locks_guard:
@@ -158,131 +269,68 @@ class ProvisioningService:
         *,
         comment: str,
         telegram_id: int | None,
+        actor: str,
     ) -> ProvisioningResult:
-        state = self._store.load_state()
-        existing_record = next((client for client in state.clients if client.id == client_id), None)
-        candidate_record = existing_record or ClientRecord(id=client_id, comment=comment)
-        catalog = build_inbound_catalog(state)
-        final_sub_id = (existing_record.sub_id if existing_record else None) or self._subscription_id_factory()
-        email = client_email(client_id)
+        def assign_subscription_id(current: ClientRecord | None) -> ClientRecord:
+            if current is None:
+                explicit_id = str(telegram_id) if telegram_id is not None and str(telegram_id) != client_id else None
+                return ClientRecord(
+                    id=client_id, comment=comment, subId=self._subscription_id_factory(), telegramId=explicit_id
+                )
+            if current.sub_id is not None:
+                return current
+            return current.model_copy(
+                update={
+                    "sub_id": self._subscription_id_factory(),
+                    "legacy_sub_id": current.legacy_sub_id or current.id,
+                }
+            )
 
-        # Group target node-inbounds by node.
-        node_inbounds: dict[int, tuple[NodeRecord, list[NodeCatalogInbound]]] = {}
-        for tag in provisioned_inbound_tags(state, candidate_record):
-            catalog_inbound = catalog[tag]
-            if not isinstance(catalog_inbound, NodeCatalogInbound):
-                continue
-            node = catalog_inbound.node
-            if node.id not in node_inbounds:
-                node_inbounds[node.id] = (node, [])
-            node_inbounds[node.id][1].append(catalog_inbound)
+        # Reserve the subscriber identity before any panel writes so every retry targets the same client.
+        reserved = await asyncio.to_thread(
+            self._store.upsert_client,
+            client_id,
+            assign_subscription_id,
+            actor=actor,
+            description="Клиент зарегистрирован",
+        )
+        record, targets = await self._current_targets(reserved)
+        for _ in range(MAX_PROVISIONING_ATTEMPTS):
+            created = reused = 0
+            error: ProvisioningError | XuiError | HTTPError | None = None
+            try:
+                for node, ids in targets:
+                    changed = await self._reconcile_node(node, record, ids)
+                    added = len(ids) if changed.created else changed.attached
+                    created += added
+                    reused += len(ids) - added
+            except (ProvisioningError, XuiError, HTTPError) as exc:
+                error = exc
 
-        clients_by_node = {node_id: self._node_client_factory(node) for node_id, (node, _) in node_inbounds.items()}
-        created = 0
-        reused = 0
+            current, current_targets = await self._current_targets(reserved)
+            if client_panel_fields(record) == client_panel_fields(current) and (
+                _target_signature(targets) == _target_signature(current_targets)
+            ):
+                if error is not None:
+                    raise ProvisioningError("could not configure the required panel inbounds") from error
+                return ProvisioningResult(client=current, created=created, reused=reused)
+            record, targets = current, current_targets
+        raise ProvisioningError("client assignments changed repeatedly during provisioning")
 
+    async def _current_targets(self, reserved: ClientRecord) -> tuple[ClientRecord, list[tuple[NodeRecord, list[int]]]]:
+        state = await asyncio.to_thread(self._store.load_state)
+        record = next((item for item in state.clients if item.id == reserved.id), None)
+        if record is None or record.effective_sub_id != reserved.effective_sub_id:
+            raise ProvisioningError(f"client {reserved.id} was removed or its subscription identity changed")
+        return record, client_node_targets(state, record, build_inbound_catalog(state))
+
+    async def _reconcile_node(self, node: NodeRecord, record: ClientRecord, ids: list[int]) -> ClientReconciliation:
+        client = self._node_client_factory(node)
         try:
-            for node_id, (node, catalog_inbounds) in node_inbounds.items():
-                xui_client = clients_by_node[node_id]
-
-                # Load all inbounds from the node once per node.
-                listed_inbounds = await xui_client.list_inbounds()
-                inbounds_by_id = {ib.id: ib for ib in listed_inbounds}
-
-                # Validate all target inbounds exist and compute per-node flow.
-                target_inbounds: list[XuiInbound] = []
-                for ci in catalog_inbounds:
-                    inbound = inbounds_by_id.get(ci.inbound.xui_inbound_id)
-                    if inbound is None:
-                        raise ProvisioningError(f"inbound {ci.inbound.xui_inbound_id} was not found on node {node.id}")
-                    target_inbounds.append(inbound)
-
-                target_ids = [ib.id for ib in target_inbounds]
-                node_flow = self._compute_node_flow(target_inbounds)
-
-                # Check whether the client already exists on this node.
-                info = await xui_client.get_client(email)
-                if info is None:
-                    payload = self._build_client_payload(
-                        client_id=client_id,
-                        sub_id=final_sub_id,
-                        comment=comment,
-                        telegram_id=telegram_id,
-                        flow=node_flow,
-                    )
-                    await xui_client.add_client(payload, target_ids)
-                    created += len(target_ids)
-                else:
-                    existing_ids = set(info.inbound_ids)
-                    missing = [i for i in target_ids if i not in existing_ids]
-                    if missing:
-                        await xui_client.attach_client(email, missing)
-                    created += len(missing)
-                    reused += len(target_ids) - len(missing)
-
+            listed = {inbound.id: inbound for inbound in await client.list_inbounds()}
+            existing = await client.get_client(client_email(record.id))
+            return await reconcile_panel_client(
+                client, record, ids, listed, existing, default_vless_flow=self._default_vless_flow
+            )
         finally:
-            for xui_client in clients_by_node.values():
-                close = getattr(xui_client, "close", None)
-                if close is not None:
-                    await close()
-
-        client_record = self._persist_client_record(
-            state.clients,
-            existing_record=existing_record,
-            client_id=client_id,
-            comment=comment,
-            sub_id=final_sub_id,
-        )
-        return ProvisioningResult(client=client_record, created=created, reused=reused)
-
-    def _build_client_payload(
-        self,
-        *,
-        client_id: str,
-        sub_id: str,
-        comment: str,
-        telegram_id: int | None,
-        flow: str,
-    ) -> JsonObject:
-        return build_client_payload(
-            client_id=client_id,
-            sub_id=sub_id,
-            comment=comment,
-            telegram_id=telegram_id,
-            flow=flow,
-        )
-
-    def _compute_node_flow(self, inbounds: list[XuiInbound]) -> str:
-        return compute_node_flow(inbounds, self._default_vless_flow)
-
-    def _persist_client_record(
-        self,
-        clients: list[ClientRecord],
-        *,
-        existing_record: ClientRecord | None,
-        client_id: str,
-        comment: str,
-        sub_id: str,
-    ) -> ClientRecord:
-        record = ClientRecord(
-            id=client_id,
-            comment=existing_record.comment if existing_record else comment,
-            subId=sub_id,
-            legacySubId=_legacy_sub_id(existing_record),
-            inboundTags=existing_record.inbound_tags if existing_record else None,
-            abroadInboundTags=existing_record.abroad_inbound_tags if existing_record else None,
-        )
-        next_clients = [client for client in clients if client.id != client_id]
-        next_clients.append(record)
-        self._store.save_clients(next_clients)
-        return record
-
-
-def _legacy_sub_id(existing_record: ClientRecord | None) -> str | None:
-    if existing_record is None:
-        return None
-    if existing_record.legacy_sub_id is not None:
-        return existing_record.legacy_sub_id
-    if existing_record.sub_id is None:
-        return existing_record.id
-    return None
+            await client.close()

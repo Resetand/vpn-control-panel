@@ -1,3 +1,10 @@
+FROM node:24-alpine AS admin-ui
+WORKDIR /ui
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.12-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -29,6 +36,7 @@ FROM app-deps AS app
 
 # Lightweight layer: registers the package itself (deps already cached above).
 COPY src ./src
+COPY --from=admin-ui /ui/dist ./src/vpn_control_plane/admin/static
 RUN uv sync --no-dev --frozen
 
 EXPOSE 8080

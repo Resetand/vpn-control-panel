@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,7 +13,7 @@ import pytest
 
 from vpn_control_plane.backup import SecretsBackupError, build_full_backup
 from vpn_control_plane.backup.secrets import ssh_public_key_fingerprint
-from vpn_control_plane.data import NodeRecord
+from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 
 NOW = datetime(2026, 11, 13, 0, 10, tzinfo=UTC)
 ROOT = "vpn-backup-20261113-0010"
@@ -66,9 +67,10 @@ def run_decrypt(root: Path, home: Path, *args: str) -> subprocess.CompletedProce
 
 @pytest.fixture
 def control_plane_files(tmp_path: Path) -> dict[str, Path]:
-    data_file = tmp_path / "data" / "data.json"
-    data_file.parent.mkdir()
-    data_file.write_text(json.dumps({"nodes": [], "clients": []}), encoding="utf-8")
+    data_file = tmp_path / "data" / "latest.json"
+    ControlPlaneStore(data_file).restore(
+        {"nodes": [node(1, "eu.example.test").model_dump(by_alias=True)], "clients": []}
+    )
     env_file = tmp_path / ".env"
     env_file.write_text("VPN_TELEGRAM_BOT_TOKEN=secret\n", encoding="utf-8")
     resolved = tmp_path / "data" / "external_subscriptions.resolved.json"
@@ -101,7 +103,6 @@ def add_monitoring_part(include_dir: Path, public_key: str, work: Path) -> None:
 async def build(files: dict[str, Path], ssh_public_key: str | None) -> bytes:
     backup = await build_full_backup(
         files["data"],
-        [node(1, "eu.example.test")],
         ssh_public_key=ssh_public_key,
         env_file=files["env"],
         external_subscriptions_file=files["resolved"],
@@ -151,6 +152,107 @@ async def test_full_backup_has_uniform_parts_and_decrypts_with_the_key_found_in_
     assert (state / "nodes" / "eu.example.test-1-x-ui.db").read_bytes() == b"db-1"
     assert (state / "nodes" / "eu.example.test-1-xray-config.json").read_bytes() == b"config-1"
     assert (root / "monitoring" / "state" / "grafana.db").read_bytes() == b"grafana"
+
+
+@pytest.mark.asyncio
+async def test_encrypted_backup_restores_configuration_captured_before_node_download(tmp_path: Path) -> None:
+    key, public_key = generate_key(tmp_path / "key")
+    data_file = tmp_path / "data" / "latest.json"
+    store = ControlPlaneStore(data_file)
+    store.restore(
+        {"nodes": [node(1, "eu.example.test").model_dump(by_alias=True)], "subscription": {"announce": "Initial"}}
+    )
+    resolved_cache = data_file.with_name("external_subscriptions.resolved.json")
+    resolved_cache.write_text("{}", encoding="utf-8")
+    (data_file.parent / "admin-sessions.sqlite3").write_bytes(b"session data")
+    initial = store.snapshot()
+    store.update_subscription("announce", "Saved", actor="Owner", description="Announcement updated")
+    before_backup = store.snapshot()
+    assert store.list_revisions(limit=1) == [before_backup.revision]
+
+    class UpdatingNode(FakeXuiNodeClient):
+        async def get_database_backup(self) -> bytes:
+            live = store.snapshot()
+            live.raw["nodes"] = [node(2, "new.example.test").model_dump(by_alias=True)]
+            store.commit(live.raw, expected_revision=live.revision.id, actor="Owner", description="Node replaced")
+            return await super().get_database_backup()
+
+    backup = await build_full_backup(
+        data_file,
+        ssh_public_key=public_key,
+        external_subscriptions_file=resolved_cache,
+        node_client_factory=cast(Any, UpdatingNode),
+        now=NOW,
+    )
+    root = extract(backup.content, tmp_path / "out")
+    restored = run_decrypt(root, tmp_path, "-i", str(key))
+
+    assert restored.returncode == 0, restored.stderr
+    state = root / "control-plane" / "state"
+    assert json.loads((state / "data.json").read_bytes()) == before_backup.raw
+    assert "nodes=eu.example.test-1\n" in (root / "control-plane" / "manifest.txt").read_text()
+    assert [file.name for file in (state / "nodes").glob("*-x-ui.db")] == ["eu.example.test-1-x-ui.db"]
+    history = state / "configuration-history"
+    assert {path.name for path in history.iterdir()} == {
+        f"{initial.revision.id}.json",
+        f"{before_backup.revision.id}.json",
+    }
+    for snapshot in (initial, before_backup):
+        captured = history / f"{snapshot.revision.id}.json"
+        assert json.loads(captured.read_bytes())["raw"] == snapshot.raw
+        assert captured.stat().st_mode & 0o777 == 0o600
+    assert not (state / "admin-sessions.sqlite3").exists()
+    assert store.load_nodes()[0].host == "new.example.test"
+
+    (state / ".data.json.history").symlink_to(history.name, target_is_directory=True)
+    destination = tmp_path / "recovered"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vpn_control_plane.data.migrate",
+            "--source",
+            str(state / "data.json"),
+            "--destination",
+            str(destination),
+            "--external-subscriptions-resolved-file",
+            resolved_cache.name,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    recovered = ControlPlaneStore(destination / "latest.json")
+    assert recovered.snapshot() == before_backup
+    assert recovered.list_revisions() == [before_backup.revision, initial.revision]
+    assert recovered.read_revision(initial.revision.id) == initial
+    assert (destination / resolved_cache.name).read_bytes() == resolved_cache.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_full_backup_uses_nodes_in_captured_configuration(tmp_path: Path) -> None:
+    key, public_key = generate_key(tmp_path / "key")
+    path = tmp_path / "data" / "latest.json"
+    earlier = node(1, "old.example.test")
+    current = node(2, "current.example.test")
+    store = ControlPlaneStore(path)
+    checkpoint = store.restore({"nodes": [earlier.model_dump(by_alias=True)]}).id
+    store.commit(
+        {"nodes": [current.model_dump(by_alias=True)]},
+        expected_revision=checkpoint,
+        actor="Owner",
+        description="Node replaced",
+    )
+
+    backup = await build_full_backup(
+        path, ssh_public_key=public_key, node_client_factory=cast(Any, FakeXuiNodeClient), now=NOW
+    )
+    root = extract(backup.content, tmp_path / "out")
+    restored = run_decrypt(root, tmp_path, "-i", str(key))
+
+    assert restored.returncode == 0, restored.stderr
+    assert "nodes=current.example.test-2\n" in (root / "control-plane" / "manifest.txt").read_text()
+    state = root / "control-plane" / "state"
+    assert (state / "nodes" / "current.example.test-2-x-ui.db").read_bytes() == b"db-2"
 
 
 @pytest.mark.asyncio

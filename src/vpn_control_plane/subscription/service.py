@@ -19,6 +19,7 @@ from fastapi import Response
 
 from vpn_control_plane.data import (
     ClientRecord,
+    ControlPlaneState,
     ControlPlaneStore,
     ExternalCatalogInbound,
     NodeCatalogInbound,
@@ -26,15 +27,13 @@ from vpn_control_plane.data import (
     NodeRecord,
     SubscriptionMetadata,
     build_inbound_catalog,
-    effective_abroad_inbound_tags,
     effective_inbound_tags,
+    subscription_metadata,
 )
+from vpn_control_plane.data.subscription_types import ABROAD_SUBSCRIPTION_TYPE, DEFAULT_SUBSCRIPTION_TYPE
 from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, resolve_reference
 from vpn_control_plane.provisioning import client_email
 from vpn_control_plane.xui import XuiNodeClient
-
-ABROAD_PATH_SEGMENT = "abroad"
-ABROAD_TITLE_SUFFIX = "Abroad"
 
 
 class SubscriptionError(RuntimeError):
@@ -42,6 +41,10 @@ class SubscriptionError(RuntimeError):
 
 
 class UnknownSubscriptionClientError(SubscriptionError):
+    pass
+
+
+class UnknownSubscriptionTypeError(SubscriptionError):
     pass
 
 
@@ -53,6 +56,8 @@ class BuiltSubscription:
     public_url: str
     subscription_userinfo: str | None = None
     node_errors: tuple[str, ...] = field(default_factory=tuple)
+    delivered_tags: tuple[str, ...] = ()
+    failed_node_ids: tuple[int, ...] = ()
 
 
 @dataclass
@@ -79,8 +84,7 @@ class SubscriptionTraffic:
 
 @dataclass(frozen=True)
 class _NodeSubscriptionData:
-    remark_by_inbound: dict[int, str] = field(default_factory=dict)
-    link_by_remark: dict[str, str] = field(default_factory=dict)
+    links_by_tag: dict[str, str] = field(default_factory=dict)
     traffic: object = None
     error: str | None = None
 
@@ -136,47 +140,58 @@ class SubscriptionService:
     def public_token_for_client(self, client: ClientRecord) -> str:
         return build_public_subscription_token(client.effective_sub_id, self._token_salt)
 
-    def public_url_for_client(self, client: ClientRecord) -> str:
-        return build_public_subscription_url(self._public_base_url, self.public_token_for_client(client))
-
-    def abroad_public_url_for_client(self, client: ClientRecord) -> str:
-        return build_public_subscription_url(
-            f"{self._public_base_url}/{ABROAD_PATH_SEGMENT}", self.public_token_for_client(client)
-        )
+    def public_url_for_client(self, client: ClientRecord, type_id: str = DEFAULT_SUBSCRIPTION_TYPE) -> str:
+        token = self.public_token_for_client(client)
+        # Preserve both published URL formats. A query parameter keeps new type IDs out of the
+        # namespace already used by configured legacy route prefixes and existing client IDs.
+        if type_id == ABROAD_SUBSCRIPTION_TYPE:
+            return build_public_subscription_url(f"{self._public_base_url}/{ABROAD_SUBSCRIPTION_TYPE}", token)
+        url = build_public_subscription_url(self._public_base_url, token)
+        return url if type_id == DEFAULT_SUBSCRIPTION_TYPE else f"{url}?{urlencode({'typeId': type_id})}"
 
     def is_public_token_for_client(self, token: str, client: ClientRecord) -> bool:
         return secrets.compare_digest(token.strip().strip("/"), self.public_token_for_client(client))
 
-    async def build(self, requested_sub_id: str, *, abroad: bool = False) -> BuiltSubscription:
-        """Build a client's subscription. The abroad variant serves the same links for people
-        living outside Russia: Happ routing is switched off so all traffic goes through the chosen
-        server, and it lives at its own URL so Happ keeps it apart from the regular subscription."""
+    async def build(self, requested_sub_id: str, *, type_id: str = DEFAULT_SUBSCRIPTION_TYPE) -> BuiltSubscription:
         requested_sub_id = requested_sub_id.strip().strip("/")
-        state = self._store.load_state()
+        state = await asyncio.to_thread(self._store.load_state)
         client = self._find_client(state.clients, requested_sub_id)
         if client is None:
             raise UnknownSubscriptionClientError("unknown subscription client")
 
+        return await self.build_for_client(state, client, type_id=type_id)
+
+    async def build_for_client(
+        self, state: ControlPlaneState, client: ClientRecord, *, type_id: str = DEFAULT_SUBSCRIPTION_TYPE
+    ) -> BuiltSubscription:
+        if type_id not in state.subscription_types:
+            raise UnknownSubscriptionTypeError("unknown subscription type")
         catalog = build_inbound_catalog(state)
-        resolved_inbounds = self._resolved_inbounds_store.load() if self._resolved_inbounds_store is not None else {}
-        requested_tags = (effective_abroad_inbound_tags if abroad else effective_inbound_tags)(state, client)
-        requested_nodes: dict[int, tuple[NodeRecord, NodeInboundRecord]] = {}
+        resolved_inbounds = (
+            await asyncio.to_thread(self._resolved_inbounds_store.load, state.external_subscriptions)
+            if self._resolved_inbounds_store is not None
+            else {}
+        )
+        requested_tags = effective_inbound_tags(state, client, type_id)
+        requested_nodes: dict[int, tuple[NodeRecord, list[NodeInboundRecord]]] = {}
         for tag in requested_tags:
             catalog_inbound = catalog[tag]
             if isinstance(catalog_inbound, NodeCatalogInbound):
-                requested_nodes.setdefault(catalog_inbound.node.id, (catalog_inbound.node, catalog_inbound.inbound))
+                _, inbounds = requested_nodes.setdefault(catalog_inbound.node.id, (catalog_inbound.node, []))
+                inbounds.append(catalog_inbound.inbound)
 
         node_clients: dict[int, XuiNodeClient] = {}
         node_data: dict[int, _NodeSubscriptionData] = {}
         node_errors: list[str] = []
         links: list[str] = []
+        delivered_tags: list[str] = []
         traffic = SubscriptionTraffic()
         email = client_email(client.id)
 
         try:
             fetch_node_ids: list[int] = []
             fetch_tasks: list[asyncio.Task[_NodeSubscriptionData]] = []
-            for node_id, (node, inbound) in requested_nodes.items():
+            for node_id, (node, inbounds) in requested_nodes.items():
                 try:
                     node_client = self._node_client_factory(node)
                 except Exception as exc:  # noqa: BLE001 - isolate a broken node client.
@@ -184,7 +199,7 @@ class SubscriptionService:
                     continue
                 node_clients[node_id] = node_client
                 fetch_node_ids.append(node_id)
-                fetch_tasks.append(asyncio.create_task(self._fetch_node_data(node, inbound, node_client, email)))
+                fetch_tasks.append(asyncio.create_task(self._fetch_node_data(node, inbounds, node_client, email)))
             fetched = await asyncio.gather(*fetch_tasks)
             node_data.update(zip(fetch_node_ids, fetched, strict=True))
             for node_id, data in node_data.items():
@@ -201,7 +216,8 @@ class SubscriptionService:
                     # external-subscriptions file; an unresolved reference is silently skipped.
                     uri = resolve_reference(external_inbound.uri, resolved_inbounds)
                     if uri and uri.strip():
-                        links.append(_normalize_link(_ensure_fragment_label(uri.strip(), external_inbound.label)))
+                        delivered_tags.append(tag)
+                        links.append(_normalize_link(uri.strip(), external_inbound.label, keep_fragment=True))
                     continue
 
                 assert isinstance(catalog_inbound, NodeCatalogInbound)
@@ -211,71 +227,81 @@ class SubscriptionService:
                 # Emit ONLY this allowed inbound's link, relabelled with our friendly label
                 # (the panel fragment is the inbound remark, not our control-plane label).
                 data = node_data[node.id]
-                remark = data.remark_by_inbound.get(node_inbound.xui_inbound_id)
-                link = data.link_by_remark.get(remark) if remark else None
+                link = data.links_by_tag.get(tag)
                 if link:
-                    links.append(_normalize_link(_relabel_fragment(link, node_inbound.label)))
+                    delivered_tags.append(tag)
+                    links.append(_normalize_link(link, node_inbound.label))
         finally:
             await asyncio.gather(*(self._close_node_client(client) for client in node_clients.values()))
 
-        metadata = state.subscription
-        public_url = self.public_url_for_client(client)
-        if abroad:
-            metadata = _abroad_metadata(metadata)
-            public_url = self.abroad_public_url_for_client(client)
-
+        metadata = subscription_metadata(state, type_id)
         return BuiltSubscription(
             client=client,
             links=links,
             metadata=metadata,
-            public_url=public_url,
-            subscription_userinfo=_build_subscription_userinfo(state.subscription.subscription_userinfo, traffic),
+            public_url=self.public_url_for_client(client, type_id),
+            subscription_userinfo=_build_subscription_userinfo(metadata.subscription_userinfo, traffic),
             node_errors=tuple(node_errors),
+            delivered_tags=tuple(delivered_tags),
+            failed_node_ids=tuple(i for i, item in node_data.items() if item.error),
         )
 
     async def _fetch_node_data(
         self,
         node: NodeRecord,
-        inbound: NodeInboundRecord,
+        inbounds: list[NodeInboundRecord],
         client: XuiNodeClient,
         email: str,
     ) -> _NodeSubscriptionData:
-        remark_by_inbound: dict[int, str] = {}
-        link_by_remark: dict[str, str] = {}
+        links_by_tag: dict[str, str] = {}
+        fallbacks: dict[str, list[tuple[str, str]]] = {}
         links_fetched = False
+        error = None
         try:
             async with asyncio.timeout(self._node_fetch_timeout_seconds):
-                inbounds = await client.list_inbounds()
-                # An inbound switched off on the panel serves nobody, so it gets no link.
-                remark_by_inbound = {
-                    ib.id: str(ib.raw.get("remark") or "") for ib in inbounds if ib.raw.get("enable") is not False
+                remarks = {
+                    ib.id: str(ib.raw.get("remark") or "")
+                    for ib in await client.list_inbounds()
+                    if ib.raw.get("enable") is not False
                 }
-                link_list = await client.get_client_links(email)
-                if not link_list:
-                    for fallback_email in _fallback_client_emails(node, inbound):
-                        link_list = await client.get_client_links(fallback_email)
-                        if link_list:
-                            break
-                link_by_remark = {}
-                for panel_link in link_list:
-                    link_by_remark.setdefault(_panel_link_remark(panel_link), panel_link)
+                personal = _links_by_remark(await client.get_client_links(email))
+                for inbound in inbounds:
+                    fallback = inbound.xui_fallback_client_email or node.xui_fallback_client_email
+                    targets = fallbacks.setdefault(fallback, []) if fallback and fallback != email else None
+                    remark = remarks.get(inbound.xui_inbound_id)
+                    if remark and remark in personal:
+                        links_by_tag[inbound.tag] = personal[remark]
+                    elif remark and targets is not None:
+                        targets.append((inbound.tag, remark))
+
+                async def read_fallback(fallback: str, targets: list[tuple[str, str]]) -> None:
+                    by_remark = _links_by_remark(await client.get_client_links(fallback))
+                    for tag, remark in targets:
+                        if remark in by_remark:
+                            links_by_tag[tag] = by_remark[remark]
+
+                # A failed fallback must not discard the personal links or the other accounts' links.
+                results = await asyncio.gather(
+                    *(read_fallback(fallback, targets) for fallback, targets in fallbacks.items() if targets),
+                    return_exceptions=True,
+                )
+                error = next((str(result) for result in results if isinstance(result, Exception)), None)
                 links_fetched = True
                 try:
-                    traffic_obj = await client.get_client_traffic(email)
-                    if not traffic_obj:
-                        for fallback_email in _fallback_client_emails(node, inbound):
-                            traffic_obj = await client.get_client_traffic(fallback_email)
-                            if traffic_obj:
-                                break
+                    traffic = await client.get_client_traffic(email)
+                    for fallback in fallbacks:
+                        if traffic:
+                            break
+                        traffic = await client.get_client_traffic(fallback)
                 except Exception:  # noqa: BLE001 - traffic is non-fatal
-                    traffic_obj = None
-                return _NodeSubscriptionData(remark_by_inbound, link_by_remark, traffic_obj)
+                    traffic = None
+                return _NodeSubscriptionData(links_by_tag, traffic, error)
         except TimeoutError:
             if links_fetched:
-                return _NodeSubscriptionData(remark_by_inbound, link_by_remark)
-            return _NodeSubscriptionData(error=f"timed out after {self._node_fetch_timeout_seconds:g}s")
+                return _NodeSubscriptionData(links_by_tag, error=error)
+            return _NodeSubscriptionData(links_by_tag, error=f"timed out after {self._node_fetch_timeout_seconds:g}s")
         except Exception as exc:  # noqa: BLE001 - keep partial subscriptions available when one node is down.
-            return _NodeSubscriptionData(error=str(exc))
+            return _NodeSubscriptionData(links_by_tag, error=str(exc))
 
     async def _close_node_client(self, client: XuiNodeClient) -> None:
         close = getattr(client, "close", None)
@@ -301,26 +327,11 @@ class SubscriptionService:
         return None
 
 
-def _abroad_metadata(metadata: SubscriptionMetadata) -> SubscriptionMetadata:
-    title = _decode_base64_header(metadata.profile_title) if metadata.profile_title else ""
-    title = f"{title} ({ABROAD_TITLE_SUFFIX})" if title else ABROAD_TITLE_SUFFIX
-    return metadata.model_copy(update={"routing": None, "routing_enable": False, "profile_title": title})
-
-
-def _decode_base64_header(value: str) -> str:
-    if not value.startswith("base64:"):
-        return value
-    try:
-        return base64.b64decode(value.removeprefix("base64:"), validate=True).decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
-        return value
-
-
-def _fallback_client_emails(node: NodeRecord, inbound: NodeInboundRecord) -> tuple[str, ...]:
-    email = inbound.xui_fallback_client_email or node.xui_fallback_client_email
-    if email is None:
-        return ()
-    return (email,)
+def _links_by_remark(links: list[str]) -> dict[str, str]:
+    by_remark: dict[str, str] = {}
+    for link in links:
+        by_remark.setdefault(_panel_link_remark(link), link)
+    return by_remark
 
 
 def render_subscription_response(subscription: BuiltSubscription) -> Response:
@@ -360,11 +371,22 @@ def render_subscription_html_response(subscription: BuiltSubscription) -> Respon
     payload = _subscription_view_payload(subscription, include_qr=True)
     template = files("vpn_control_plane.subscription").joinpath("assets/subscription.html").read_text(encoding="utf-8")
     title = payload["subscription"]["title"]
+    nonce = secrets.token_urlsafe(18)
+    template = template.replace("<script>", f'<script nonce="{nonce}">')
     content = template.replace("__SUBSCRIPTION_TITLE__", _html_escape(title)).replace(
         "__SUBSCRIPTION_PAYLOAD__",
         _json_script_escape(json.dumps(payload, ensure_ascii=False)),
     )
-    return Response(content=content, media_type="text/html; charset=utf-8")
+    # This public page shares its origin with the private admin UI; only our inline script may run.
+    return Response(
+        content=content,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+            "img-src data:; base-uri 'none'; form-action 'none'",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 def _decoded_subscription_body(subscription: BuiltSubscription) -> str:
@@ -407,13 +429,13 @@ def _subscription_view_payload(subscription: BuiltSubscription, *, include_qr: b
 
 def _subscription_link_payload(link: str, index: int) -> dict[str, Any]:
     return {
-        "name": _subscription_link_name(link, index),
+        "name": subscription_link_name(link, index),
         "protocol": _subscription_link_protocol(link),
         "url": link,
     }
 
 
-def _subscription_link_name(link: str, index: int) -> str:
+def subscription_link_name(link: str, index: int) -> str:
     fragment = urlsplit(link).fragment
     if fragment:
         try:
@@ -543,22 +565,6 @@ def _timestamp_seconds(value: object) -> int | None:
     return timestamp
 
 
-def _ensure_fragment_label(uri: str, label: str) -> str:
-    prefix, separator, fragment = uri.partition("#")
-    if separator and fragment:
-        return uri
-    return f"{prefix}#{quote(label, safe='')}"
-
-
-def _relabel_fragment(uri: str, label: str) -> str:
-    """Replace the URL fragment with the control-plane label (panel links carry the
-    inbound remark as the fragment). If we have no label, keep the panel's fragment."""
-    if not label or uri.lower().startswith(_AMNEZIAWG_SCHEME):
-        return uri
-    prefix = uri.partition("#")[0]
-    return f"{prefix}#{quote(label, safe='')}"
-
-
 # AmneziaWG share links are ``vpn://<base64 wg config>``: the whole payload is the config,
 # so a ``#label`` suffix would corrupt the base64 the client decodes, and the inbound remark
 # arrives as a ``# <remark>`` comment inside that config instead of as a URL fragment.
@@ -590,8 +596,12 @@ _HYSTERIA2_SCHEMES = ("hysteria2://", "hy2://")
 _HYSTERIA2_SPEC_PARAMS = {"sni", "insecure", "obfs", "obfs-password", "pinsha256", "mport"}
 
 
-def _normalize_link(uri: str) -> str:
-    """Rewrite a panel link into its most interoperable canonical form before serving it."""
+def _normalize_link(uri: str, label: str, *, keep_fragment: bool = False) -> str:
+    if uri.lower().startswith(_AMNEZIAWG_SCHEME):
+        return uri
+    prefix, _, fragment = uri.partition("#")
+    if label and not (keep_fragment and fragment):
+        uri = f"{prefix}#{quote(label, safe='')}"
     return _normalize_hysteria2_link(uri)
 
 
@@ -623,7 +633,16 @@ def _normalize_hysteria2_link(uri: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
+def _base64_header_payload(value: str) -> bytes | None:
+    if not value.startswith("base64:"):
+        return None
+    try:
+        return base64.b64decode(value.removeprefix("base64:"), validate=True)
+    except ValueError:
+        return None
+
+
 def _base64_header(value: str) -> str:
-    if value.startswith("base64:"):
+    if _base64_header_payload(value) is not None:
         return value
     return "base64:" + base64.b64encode(value.encode("utf-8")).decode("ascii")

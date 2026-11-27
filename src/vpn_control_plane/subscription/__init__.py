@@ -1,9 +1,9 @@
 from vpn_control_plane.subscription.service import (
-    ABROAD_PATH_SEGMENT,
     BuiltSubscription,
     SubscriptionError,
     SubscriptionService,
     UnknownSubscriptionClientError,
+    UnknownSubscriptionTypeError,
     build_public_subscription_token,
     build_public_subscription_url,
     normalize_subscription_base_url,
@@ -16,11 +16,11 @@ from vpn_control_plane.subscription.service import (
 )
 
 __all__ = [
-    "ABROAD_PATH_SEGMENT",
     "BuiltSubscription",
     "SubscriptionError",
     "SubscriptionService",
     "UnknownSubscriptionClientError",
+    "UnknownSubscriptionTypeError",
     "build_public_subscription_token",
     "build_public_subscription_url",
     "normalize_subscription_base_url",

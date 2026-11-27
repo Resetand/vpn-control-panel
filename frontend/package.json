@@ -1,0 +1,27 @@
+{
+  "name": "vpn-control-plane-admin",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@dnd-kit/react": "0.5.3",
+    "@mantine/core": "8.3.18",
+    "@mantine/hooks": "8.3.18",
+    "lucide-react": "0.577.0",
+    "react": "19.2.7",
+    "react-dom": "19.2.7",
+    "react-router-dom": "7.18.7"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "jsdom": "29.1.1",
+    "typescript": "5.9.3",
+    "vite": "8.3.5"
+  }
+}

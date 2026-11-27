@@ -1,5 +1,9 @@
 .env
 data
+local/data
+**/.history
+**/.*.history
+**/.*.versions
 .venv
 venv
 __pycache__
@@ -18,3 +22,14 @@ tmp
 *.tar
 *.tar.gz
 *.zip
+.git
+openspec
+.env.local
+.env.*local*
+data*.json
+local/nodes
+local/docker-compose.local.yml
+external_subscriptions*.resolved.json
+frontend/node_modules
+frontend/dist
+*.sqlite3*

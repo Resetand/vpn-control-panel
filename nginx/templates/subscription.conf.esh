@@ -18,3 +18,29 @@ server {
         return 404;
     }
 }
+
+server {
+    listen ${VPN_ADMIN_PORT} ssl http2;
+    server_name ${VPN_SUBSCRIPTION_DOMAIN};
+    ssl_certificate /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    # Keep the original host and port, even behind another port mapping.
+    absolute_redirect off;
+    location = ${VPN_ADMIN_PREFIX} {
+        return 308 ${VPN_ADMIN_PREFIX}/;
+    }
+
+    location ^~ ${VPN_ADMIN_PREFIX}/ {
+        proxy_pass http://app:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        add_header Cache-Control "no-store" always;
+    }
+
+    location / {
+        return 404;
+    }
+}

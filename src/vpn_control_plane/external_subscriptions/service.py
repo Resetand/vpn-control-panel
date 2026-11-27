@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -14,6 +15,7 @@ from vpn_control_plane.external_subscriptions.cache import (
     ResolvedExternalInbound,
     ResolvedInbounds,
     ResolvedInboundsStore,
+    source_fingerprint,
 )
 from vpn_control_plane.external_subscriptions.parser import (
     ParsedSubscriptionEntry,
@@ -57,6 +59,7 @@ class ExternalSubscriptionService:
         fetcher: Fetcher | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
+        self._write_lock = asyncio.Lock()
         self._store = store
         self._cache = ResolvedInboundsStore(settings.external_subscriptions_resolved_path)
         self._fetch = fetcher or _http_fetch
@@ -71,62 +74,70 @@ class ExternalSubscriptionService:
 
     async def refresh_due(self) -> None:
         """Refresh only subscriptions whose updateInterval has elapsed (the loop's per-tick work)."""
-        subscriptions = self._store.load_state().external_subscriptions
-        if not subscriptions:
-            return
-        resolved = self._cache.load()
-        now_dt = self._now()
-        due = [subscription for subscription in subscriptions if self._is_due(subscription, resolved, now_dt)]
-        await self._refresh(subscriptions, due, resolved, now_dt)
+        async with self._write_lock:
+            subscriptions = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
+            resolved = await asyncio.to_thread(self._cache.load, subscriptions)
+            now_dt = self._now()
+            due = [sub for sub in subscriptions if self._is_due(sub, resolved, now_dt)]
+            await self._refresh(due, now_dt)
 
     async def refresh_all(self) -> ResolvedInbounds:
-        """Force-refresh every subscription regardless of interval (manual one-shot run)."""
-        subscriptions = self._store.load_state().external_subscriptions
-        resolved = self._cache.load()
-        if not subscriptions:
-            return resolved
-        await self._refresh(subscriptions, subscriptions, resolved, self._now())
-        return self._cache.load()
+        """Force-refresh all configured sources and return the last known entries."""
+        async with self._write_lock:
+            subscriptions = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
+            await self._refresh(subscriptions, self._now())
+            current = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
+            return await asyncio.to_thread(self._cache.load, current)
+
+    async def discover(self, subscription: ExternalSubscriptionRecord) -> list[ResolvedExternalInbound]:
+        body = await self._fetch(subscription.url)
+        return build_resolved_inbounds(subscription, parse_subscription_body(body), now=self._now().isoformat())
+
+    async def refresh_selected(self, names: set[str]) -> dict[str, bool]:
+        async with self._write_lock:
+            sources = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
+            selected = [source for source in sources if source.name in names]
+            return await self._refresh(selected, self._now())
 
     async def _refresh(
         self,
-        subscriptions: list[ExternalSubscriptionRecord],
         to_refresh: list[ExternalSubscriptionRecord],
-        resolved: ResolvedInbounds,
         now_dt: datetime,
-    ) -> None:
+    ) -> dict[str, bool]:
         if not to_refresh:
-            return
+            return {}
         now_iso = now_dt.isoformat()
 
         # Fetch each distinct url at most once per cycle (subscriptions may share a url).
         bodies = await self._fetch_bodies({subscription.url for subscription in to_refresh})
 
-        # Keep entries of subscriptions we are not refreshing now; drop entries of subscriptions
-        # removed from data.json (orphan cleanup).
-        updated: ResolvedInbounds = {
-            subscription.name: resolved.get(subscription.name, []) for subscription in subscriptions
-        }
-        changed = False
+        # The fetch may finish after the owner replaced its source.
+        current = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
+        fingerprints = {subscription.name: source_fingerprint(subscription) for subscription in current}
+        updated = await asyncio.to_thread(self._cache.load, current)
+        results: dict[str, bool] = {}
         for subscription in to_refresh:
             body = bodies.get(subscription.url)
-            if body is None:
-                continue  # fetch failed -> keep last-known entries and retry next tick
+            matches = fingerprints.get(subscription.name) == source_fingerprint(subscription)
+            available = body is not None and matches
+            results[subscription.name] = available
+            if body is None or not matches:
+                continue
             updated[subscription.name] = build_resolved_inbounds(
                 subscription, parse_subscription_body(body), now=now_iso
             )
-            changed = True
 
-        if changed:
-            self._cache.save(updated)
+        if any(results.values()):
+            await asyncio.to_thread(self._cache.save, updated, current)
+        return results
 
     async def _fetch_bodies(self, urls: set[str]) -> dict[str, str | None]:
         bodies: dict[str, str | None] = {}
         for url in urls:
             try:
                 bodies[url] = await self._fetch(url)
-            except Exception as exc:  # noqa: BLE001 - one feed failing must not abort the others.
-                logger.warning("External subscription fetch failed", extra={"url": url, "error": str(exc)})
+            except Exception:  # noqa: BLE001 - one feed failing must not abort the others.
+                logger.warning("External subscription fetch failed")
                 bodies[url] = None
         return bodies
 

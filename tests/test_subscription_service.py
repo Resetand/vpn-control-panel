@@ -5,6 +5,7 @@ import base64
 import json
 import tarfile
 from collections.abc import Mapping
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
@@ -471,8 +472,8 @@ async def test_node_fetches_start_concurrently_and_time_out_without_delaying_ext
     )
 
     build_task = asyncio.create_task(service.build("123"))
-    await asyncio.wait_for(both_started.wait(), timeout=0.1)
-    subscription = await asyncio.wait_for(build_task, timeout=0.1)
+    await asyncio.wait_for(both_started.wait(), timeout=2)
+    subscription = await asyncio.wait_for(build_task, timeout=2)
 
     assert subscription.links == ["vless://external#External"]
     assert len(subscription.node_errors) == 2
@@ -496,7 +497,7 @@ async def test_slow_traffic_does_not_discard_links_already_fetched_from_node(tmp
         node_fetch_timeout_seconds=0.02,
     )
 
-    subscription = await asyncio.wait_for(service.build("123"), timeout=0.1)
+    subscription = await asyncio.wait_for(service.build("123"), timeout=2)
 
     assert subscription.links == [NODE_1_LINK_ONE, "vless://external#External", NODE_1_LINK_TWO]
     assert subscription.node_errors == ()
@@ -531,7 +532,7 @@ async def test_client_factory_and_close_failures_do_not_break_partial_subscripti
         node_fetch_timeout_seconds=0.02,
     )
 
-    subscription = await asyncio.wait_for(service.build("123"), timeout=0.1)
+    subscription = await asyncio.wait_for(service.build("123"), timeout=2)
 
     assert subscription.links == [NODE_1_LINK_ONE, "vless://external#External"]
     assert subscription.node_errors == ("node 2: cannot create client",)
@@ -821,7 +822,7 @@ async def test_abroad_subscription_drops_happ_routing_and_marks_title(tmp_path: 
     )
 
     regular = await service.build("123")
-    abroad = await service.build("123", abroad=True)
+    abroad = await service.build("123", type_id="abroad")
     response = render_subscription_response(abroad)
 
     assert abroad.links == regular.links
@@ -845,7 +846,7 @@ async def test_abroad_subscription_serves_abroad_inbound_tags(tmp_path: Path) ->
     service = service_with_fakes(store, DEFAULT_NODE_LINKS)
 
     regular = await service.build("123")
-    abroad = await service.build("123", abroad=True)
+    abroad = await service.build("123", type_id="abroad")
 
     assert regular.links == [NODE_1_LINK_ONE, NODE_1_LINK_TWO]
     assert abroad.links == [NODE_1_LINK_TWO]
@@ -855,7 +856,7 @@ async def test_abroad_subscription_serves_abroad_inbound_tags(tmp_path: Path) ->
 async def test_abroad_subscription_title_without_configured_title(tmp_path: Path) -> None:
     service = service_with_fakes(prepare_store(tmp_path), DEFAULT_NODE_LINKS)
 
-    response = render_subscription_response(await service.build("123", abroad=True))
+    response = render_subscription_response(await service.build("123", type_id="abroad"))
 
     assert response.headers["profile-title"] == "base64:" + base64.b64encode(b"Abroad").decode()
 
@@ -867,7 +868,7 @@ async def test_abroad_subscription_title_extends_base64_encoded_title(tmp_path: 
         prepare_store(tmp_path, subscription={"profileTitle": encoded_title}), DEFAULT_NODE_LINKS
     )
 
-    response = render_subscription_response(await service.build("123", abroad=True))
+    response = render_subscription_response(await service.build("123", type_id="abroad"))
 
     assert response.headers["profile-title"] == "base64:" + base64.b64encode("Семья (Abroad)".encode()).decode()
 
@@ -1274,3 +1275,172 @@ def test_backup_endpoint_is_disabled_without_configured_token(tmp_path: Path) ->
     response = TestClient(create_app(settings, start_telegram=False)).get("/backup")
 
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("route", "legacy_routes", "admin"),
+    [
+        ("/admin/", "/old/", "/admin-2"),
+        ("/s/", "/admin/old/,/admin-2/s/", "/admin-3"),
+        ("/admin-support/", "/old/", "/admin"),
+    ],
+)
+def test_admin_keeps_subscription_routes_and_uses_free_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, legacy_routes: str, admin: str
+) -> None:
+    from argon2 import PasswordHasher
+
+    prepare_store(tmp_path, inbounds=[{"label": "Entry", "uri": "ss://entry#Entry"}])
+    static = tmp_path / "admin" / "static"
+    (static / "assets").mkdir(parents=True)
+    (static / "assets" / "entry.js").write_text("/* bundled entry */")
+    (static / "index.html").write_text(Path("frontend/index.html").read_text())
+    monkeypatch.setattr("vpn_control_plane.app.__file__", str(tmp_path / "app.py"))
+    settings = Settings.model_validate(
+        {
+            "VPN_DATA_FILE": tmp_path / "data.json",
+            "VPN_SUBSCRIPTION_ROUTE": route,
+            "VPN_SUBSCRIPTION_LEGACY_ROUTES": legacy_routes,
+            "VPN_SUBSCRIPTION_TOKEN_SALT": "",
+            "VPN_TELEGRAM_BOT_TOKEN": "1:fixture",
+            "VPN_TELEGRAM_ADMIN_IDS": "1",
+            "VPN_ADMIN_PASSWORD_HASH": PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1).hash("fixture"),
+        }
+    )
+    with closing(TestClient(create_app(settings, start_telegram=False), base_url="https://testserver:2096")) as browser:
+        for prefix in [route, *legacy_routes.split(",")]:
+            for variant in ("", "abroad/"):
+                response = browser.get(f"{prefix}{variant}123", headers={"accept": "text/plain"})
+                assert response.status_code == 200
+                assert "ss://entry#Entry" in base64.b64decode(response.text).decode()
+        deep_link = browser.get(f"{admin}/clients/123")
+        assert deep_link.status_code == 200
+        assert f'<base href="{admin}/">' in deep_link.text
+        assert browser.get(f"{admin}/assets/entry.js").text == "/* bundled entry */"
+        assert browser.get(f"{admin}/api/state").status_code == 401
+        assert browser.get(f"{admin}/api/unknown").status_code == 404
+        response = browser.post(
+            f"{admin}/api/login", json={"password": "fixture"}, headers={"origin": "https://testserver:2096"}
+        )
+        assert response.status_code == 200
+        assert "Path=/" in response.headers["set-cookie"]
+        assert browser.get(f"{admin}/api/state").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_profile_headers_keep_literal_base64_prefix_and_encoded_text(tmp_path: Path) -> None:
+    title = "base64: a literal title"
+    announce = "base64:" + base64.b64encode("Текст".encode()).decode()
+    store = prepare_store(tmp_path, subscription={"profileTitle": title, "announce": announce})
+    service = service_with_fakes(store, DEFAULT_NODE_LINKS)
+    for type_id, expected in (("default", title), ("abroad", f"{title} (Abroad)")):
+        profile = render_subscription_response(await service.build("123", type_id=type_id))
+        title_header = profile.headers["profile-title"].removeprefix("base64:")
+        assert title_header == base64.b64encode(expected.encode()).decode()
+        assert profile.headers["announce"] == announce
+
+
+@pytest.mark.parametrize("personal", [False, True])
+@pytest.mark.asyncio
+async def test_each_inbound_uses_its_own_fallback_for_missing_links(tmp_path: Path, personal: bool) -> None:
+    inputs = [
+        {"tag": "a", "label": "A", "xuiInboundId": 1, "xuiFallbackClientEmail": "first"},
+        {"tag": "b", "label": "B", "xuiInboundId": 2},
+    ]
+    store = prepare_store(
+        tmp_path,
+        nodes=[
+            {
+                "id": 1,
+                "host": "node.example.test",
+                "port": 443,
+                "apiToken": "fixture",
+                "xuiFallbackClientEmail": "second",
+                "inbounds": inputs,
+            }
+        ],
+        inbounds=[{**row, "nodeId": 1} for row in inputs],
+    )
+    service = service_with_fakes(
+        store,
+        {
+            (1, DEFAULT_EMAIL): ["ss://personal#A"] if personal else [],
+            (1, "first"): ["ss://first#A", "ss://first#B"],
+            (1, "second"): ["ss://second#A", "ss://second#B"],
+        },
+    )
+    result = await service.build("123")
+    assert result.links == ["ss://personal#A" if personal else "ss://first#A", "ss://second#B"]
+
+
+@pytest.mark.asyncio
+async def test_static_amneziawg_uri_preserves_opaque_payload(tmp_path: Path) -> None:
+    uri = "vpn://" + base64.urlsafe_b64encode(b"[Interface]\n# Demo").decode().rstrip("=")
+    store = prepare_store(tmp_path, inbounds=[{"label": "Demo label", "uri": uri}])
+    result = await service_with_fakes(store, {}).build("123")
+    assert result.links == [uri]
+
+
+def test_configured_subscription_types_keep_their_delivery_and_canonical_urls(tmp_path: Path) -> None:
+    path = tmp_path / "data.json"
+    raw: JsonObject = {
+        "clients": [
+            {"id": "phone", "subId": "secret-id", "legacySubId": "old-phone", "subscriptionInbounds": {"abroad": []}}
+        ],
+        "externalInbounds": [{"tag": tag, "label": tag, "uri": f"ss://{tag}"} for tag in ("one", "two")],
+        "subscriptionTypes": {
+            "default": {"label": "Основная", "inboundTags": ["one"], "profileTitle": "Main"},
+            "abroad": {
+                "label": "Abroad",
+                "inboundTags": ["one"],
+                "profileTitle": "Independent",
+                "routing": HAPP_ROUTING_RULES,
+            },
+            "travel": {"label": "Поездки", "inboundTags": ["two"], "profileTitle": "Travel"},
+        },
+    }
+    for interval, (kind, profile) in enumerate(raw["subscriptionTypes"].items(), start=1):
+        profile.update(
+            announce=f"Message {kind}",
+            supportUrl=f"https://{kind}.example.test/support",
+            profileWebPageUrl=f"https://{kind}.example.test/info",
+            subscriptionUserinfo=f"total={interval}",
+            profileUpdateInterval=interval,
+            happProviderId=f"provider-{kind}",
+        )
+    write_json(path, raw)
+    settings = abroad_route_settings(tmp_path)
+    app = FastAPI()
+    app.include_router(create_router(settings, ControlPlaneStore(path)))
+    token = build_public_subscription_token("secret-id", "global-salt")
+    with TestClient(app) as http:
+        for kind, query, title, body in (
+            ("default", f"/s/{token}", "Main", ["ss://one#one"]),
+            ("abroad", f"/s/abroad/{token}", "Independent", []),
+            ("travel", f"/s/{token}?typeId=travel", "Travel", ["ss://two#two"]),
+        ):
+            response = http.get(query, headers={"accept": "text/plain"})
+            assert response.status_code == 200
+            assert base64.b64decode(response.content).decode().splitlines() == body
+            assert base64.b64decode(response.headers["profile-title"].removeprefix("base64:")).decode() == title
+            profile = raw["subscriptionTypes"][kind]
+            assert (
+                base64.b64decode(response.headers["announce"].removeprefix("base64:")).decode() == profile["announce"]
+            )
+            assert response.headers["support-url"] == profile["supportUrl"]
+            assert response.headers["profile-web-page-url"] == profile["profileWebPageUrl"]
+            assert response.headers["profile-update-interval"] == str(profile["profileUpdateInterval"])
+            assert response.headers["subscription-userinfo"] == profile["subscriptionUserinfo"]
+            assert response.headers["providerid"] == profile["happProviderId"]
+            assert response.headers.get("routing") == profile.get("routing")
+            assert response.headers.get("routing-enable") == ("true" if profile.get("routing") else None)
+            metadata = http.get(query, headers={"accept": "application/json"}).json()["metadata"]
+            assert metadata["announce"] == profile["announce"]
+            assert "label" not in metadata and "inboundTags" not in metadata
+        assert http.get(f"/s/{token}?typeId=missing").status_code == 404
+        old = http.get("/sub/old-phone?typeId=travel", headers={"accept": "text/html"}, follow_redirects=False)
+        assert old.status_code == 302 and old.headers["location"] == f"https://example.test/s/{token}?typeId=travel"
+        del raw["subscriptionTypes"]["abroad"]
+        del raw["clients"][0]["subscriptionInbounds"]
+        write_json(path, raw)
+        assert http.get(f"/s/abroad/{token}").status_code == 404

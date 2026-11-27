@@ -5,12 +5,15 @@ import logging
 import os
 import re
 import tempfile
+from collections.abc import Sequence
+from hashlib import sha256
 from pathlib import Path
 from threading import RLock
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from vpn_control_plane.data import ExternalSubscriptionRef, parse_external_subscription_ref
+from vpn_control_plane.data import ExternalSubscriptionRecord, ExternalSubscriptionRef, parse_external_subscription_ref
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +28,22 @@ class ResolvedExternalInbound(BaseModel):
     updated_at: str = Field(alias="updatedAt")
 
 
-# Generated file shape: {subscription_name: [ResolvedExternalInbound, ...]}.
 ResolvedInbounds = dict[str, list[ResolvedExternalInbound]]
 
-_ADAPTER: TypeAdapter[ResolvedInbounds] = TypeAdapter(ResolvedInbounds)
+
+class _CachedSource(BaseModel):
+    fingerprint: str
+    entries: list[ResolvedExternalInbound]
+
+
+class _CacheDocument(BaseModel):
+    version: Literal[1] = 1
+    sources: dict[str, _CachedSource]
+
+
+def source_fingerprint(source: ExternalSubscriptionRecord) -> str:
+    definition = json.dumps([source.url, source.inbound_filter], ensure_ascii=False, separators=(",", ":"))
+    return sha256(definition.encode()).hexdigest()
 
 
 class ResolvedInboundsStore:
@@ -39,29 +54,39 @@ class ResolvedInboundsStore:
         self._path = Path(path)
         self._lock = RLock()
 
-    def load(self) -> ResolvedInbounds:
+    def load(self, subscriptions: Sequence[ExternalSubscriptionRecord]) -> ResolvedInbounds:
         with self._lock:
             try:
                 raw = self._path.read_text(encoding="utf-8")
             except FileNotFoundError:
                 return {}
-            except OSError as exc:
-                logger.warning(
-                    "Could not read resolved inbounds file", extra={"path": str(self._path), "error": str(exc)}
-                )
+            except (OSError, UnicodeError):
+                logger.warning("Could not read resolved inbounds file", extra={"path": str(self._path)})
                 return {}
             try:
-                return _ADAPTER.validate_python(json.loads(raw))
-            except (json.JSONDecodeError, ValidationError) as exc:
-                logger.warning(
-                    "Ignoring malformed resolved inbounds file",
-                    extra={"path": str(self._path), "error": str(exc)},
-                )
+                payload = json.loads(raw)
+                # Legacy generated caches have no source identity, so refetch before serving their links.
+                if isinstance(payload, dict) and "version" not in payload:
+                    return {}
+                cached = _CacheDocument.model_validate(payload).sources
+            except (json.JSONDecodeError, ValidationError):
+                logger.warning("Ignoring malformed resolved inbounds file", extra={"path": str(self._path)})
                 return {}
+        return {
+            source.name: cached[source.name].entries
+            for source in subscriptions
+            if source.name in cached and cached[source.name].fingerprint == source_fingerprint(source)
+        }
 
-    def save(self, resolved: ResolvedInbounds) -> None:
-        data = _ADAPTER.dump_python(resolved, by_alias=True, mode="json")
-        serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    def save(self, resolved: ResolvedInbounds, subscriptions: Sequence[ExternalSubscriptionRecord]) -> None:
+        document = _CacheDocument(
+            sources={
+                source.name: _CachedSource(fingerprint=source_fingerprint(source), entries=resolved[source.name])
+                for source in subscriptions
+                if source.name in resolved
+            }
+        )
+        serialized = document.model_dump_json(by_alias=True, indent=2) + "\n"
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             temp_path: Path | None = None
@@ -102,10 +127,13 @@ def resolve_reference(uri: str, resolved: ResolvedInbounds) -> str | None:
         return None
     if ref is None:
         return uri
-    return _resolve_ref(ref, resolved.get(ref.name, []))
+    entry = match_reference(ref, resolved.get(ref.name, []))
+    return entry.uri if entry else None
 
 
-def _resolve_ref(ref: ExternalSubscriptionRef, entries: list[ResolvedExternalInbound]) -> str | None:
+def match_reference(
+    ref: ExternalSubscriptionRef, entries: list[ResolvedExternalInbound]
+) -> ResolvedExternalInbound | None:
     if ref.is_regex:
         try:
             pattern = re.compile(ref.query)
@@ -113,9 +141,9 @@ def _resolve_ref(ref: ExternalSubscriptionRef, entries: list[ResolvedExternalInb
             return None
         for entry in entries:
             if pattern.search(entry.slug):
-                return entry.uri
+                return entry
         return None
     for entry in entries:
         if entry.slug == ref.query:
-            return entry.uri
+            return entry
     return None

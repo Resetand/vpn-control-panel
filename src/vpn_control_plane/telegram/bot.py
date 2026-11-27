@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import base64
-import binascii
-import json
+import asyncio
 import logging
 from dataclasses import dataclass
 from io import BytesIO
@@ -25,10 +23,11 @@ from vpn_control_plane.backup import SecretsBackupError, build_full_backup
 from vpn_control_plane.config import Settings
 from vpn_control_plane.data import (
     ControlPlaneStore,
-    SubscriptionMetadata,
 )
+from vpn_control_plane.data.subscription_types import ABROAD_SUBSCRIPTION_TYPE
 from vpn_control_plane.provisioning import ProvisioningError, ProvisioningResult, ProvisioningService
 from vpn_control_plane.subscription import SubscriptionService
+from vpn_control_plane.subscription.routing import is_valid_happ_routing as is_valid_happ_routing
 from vpn_control_plane.telegram.setup_messages import (
     SUBSCRIPTION_CAPTION,
     build_abroad_instructions,
@@ -41,11 +40,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_MANUAL_CLIENT_COMMENT = "manual"
 HELP_TEXT = "Введите /start, чтобы получить или обновить доступ."
 BACKUP_CAPTION = "Бекап VPN: control plane, 3x-UI ноды, подключённые сервисы. Как восстановить — README.md внутри."
-ROUTING_PREFIXES = ("happ://routing/onadd/", "happ://routing/add/")
 ALLOWED_CHAT_MEMBER_STATUSES = {ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}
 USER_BOT_COMMANDS = [
     BotCommand(command="start", description="Получить VPN-доступ"),
-    BotCommand(command="abroad", description="Ссылка без маршрутизации (для жизни за границей)"),
+    BotCommand(command="abroad", description="Получить подписку Abroad"),
     BotCommand(command="help", description="Краткая справка"),
     BotCommand(command="status", description="Проверить статус бота"),
     BotCommand(command="id", description="Показать ваш Telegram ID"),
@@ -53,10 +51,10 @@ USER_BOT_COMMANDS = [
 ADMIN_BOT_COMMANDS = [
     *USER_BOT_COMMANDS,
     BotCommand(command="issue", description="Создать VPN-клиента"),
-    BotCommand(command="announce", description="Обновить объявление"),
-    BotCommand(command="unannounce", description="Очистить объявление"),
+    BotCommand(command="announce", description="Обновить объявление основной подписки"),
+    BotCommand(command="unannounce", description="Очистить объявление основной подписки"),
     BotCommand(command="backup", description="Получить бекап"),
-    BotCommand(command="set_routing", description="Обновить routing"),
+    BotCommand(command="set_routing", description="Обновить маршрутизацию основной подписки"),
 ]
 
 
@@ -171,10 +169,12 @@ async def handle_start(message: Message, services: TelegramBotServices, bot: Bot
 
 
 async def handle_abroad(message: Message, services: TelegramBotServices, bot: Bot | None = None) -> None:
-    result = await _provision_telegram_user(message, services, bot, command="/abroad")
+    result = await _provision_telegram_user(
+        message, services, bot, command="/abroad", required_type=ABROAD_SUBSCRIPTION_TYPE
+    )
     if result is None:
         return
-    subscription_url = services.subscription.abroad_public_url_for_client(result.client)
+    subscription_url = services.subscription.public_url_for_client(result.client, ABROAD_SUBSCRIPTION_TYPE)
     await send_subscription_key(message, subscription_url, qr_filename="subscription_abroad_qr.png")
     await message.answer(build_abroad_instructions(), parse_mode="HTML", disable_web_page_preview=True)
 
@@ -185,6 +185,7 @@ async def _provision_telegram_user(
     bot: Bot | None,
     *,
     command: str,
+    required_type: str | None = None,
 ) -> ProvisioningResult | None:
     user = message.from_user
     if user is None:
@@ -199,6 +200,12 @@ async def _provision_telegram_user(
         return None
 
     await message.answer("Настраиваю VPN-доступ, подождите...")
+    if (
+        required_type is not None
+        and required_type not in (await asyncio.to_thread(services.store.load_state)).subscription_types
+    ):
+        await message.answer("Этот тип подписки сейчас недоступен.")
+        return None
     try:
         result = await services.provisioning.ensure_telegram_user(
             user.id,
@@ -276,8 +283,13 @@ async def handle_announce(message: Message, services: TelegramBotServices, bot: 
         await message.answer("Укажите текст объявления: /announce <text>")
         return
 
-    current = services.store.load_subscription()
-    services.store.save_subscription(current.model_copy(update={"announce": announcement}))
+    await asyncio.to_thread(
+        services.store.update_subscription,
+        "announce",
+        announcement,
+        actor="Telegram",
+        description="Объявление обновлено",
+    )
     await message.answer("Объявление обновлено.")
 
 
@@ -289,8 +301,9 @@ async def handle_unannounce(message: Message, services: TelegramBotServices, bot
     if not await _ensure_admin(message, services.settings, user.id, command="/unannounce"):
         return
 
-    current = services.store.load_subscription()
-    services.store.save_subscription(current.model_copy(update={"announce": None}))
+    await asyncio.to_thread(
+        services.store.update_subscription, "announce", None, actor="Telegram", description="Объявление очищено"
+    )
     await message.answer("Объявление очищено.")
 
 
@@ -307,7 +320,6 @@ async def handle_backup(message: Message, services: TelegramBotServices, bot: Bo
     try:
         backup = await build_full_backup(
             services.store.data_file,
-            services.store.load_nodes(),
             ssh_public_key=services.settings.backup_secrets_ssh_key,
             env_file=services.settings.backup_secrets_env_file,
             external_subscriptions_file=services.settings.external_subscriptions_resolved_path,
@@ -342,8 +354,9 @@ async def handle_set_routing(message: Message, services: TelegramBotServices, bo
         )
         return
 
-    current = services.store.load_subscription()
-    services.store.save_subscription(current.model_copy(update={"routing": routing}))
+    await asyncio.to_thread(
+        services.store.update_subscription, "routing", routing, actor="Telegram", description="Routing обновлён"
+    )
     await message.answer("Routing обновлен.")
 
 
@@ -372,33 +385,11 @@ def generate_qr_png(data: str) -> bytes:
     return buffer.getvalue()
 
 
-def is_valid_happ_routing(value: str) -> bool:
-    payload = ""
-    for prefix in ROUTING_PREFIXES:
-        if value.startswith(prefix):
-            payload = value.removeprefix(prefix)
-            break
-    if not payload:
-        return False
-
-    padding = "=" * (-len(payload) % 4)
-    try:
-        decoded = base64.b64decode(payload + padding, validate=True).decode("utf-8")
-        json.loads(decoded)
-    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    return True
-
-
 def command_argument(text: str | None) -> str:
     if not text:
         return ""
     parts = text.split(maxsplit=1)
     return parts[1].strip() if len(parts) > 1 else ""
-
-
-def update_subscription_announcement(current: SubscriptionMetadata, announcement: str | None) -> SubscriptionMetadata:
-    return current.model_copy(update={"announce": announcement})
 
 
 async def _is_user_allowed_for_start(settings: Settings, bot: Bot | None, user_id: int) -> bool:

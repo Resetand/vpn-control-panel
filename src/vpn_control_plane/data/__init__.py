@@ -1,3 +1,4 @@
+from vpn_control_plane.data.configuration import RawConfiguration
 from vpn_control_plane.data.models import (
     CatalogInbound,
     ClientRecord,
@@ -10,17 +11,33 @@ from vpn_control_plane.data.models import (
     NodeInboundRecord,
     NodeRecord,
     SubscriptionMetadata,
+    SubscriptionType,
     build_inbound_catalog,
-    effective_abroad_inbound_tags,
     effective_inbound_tags,
     parse_external_subscription_ref,
     provisioned_inbound_tags,
+    subscription_metadata,
 )
-from vpn_control_plane.data.store import ControlPlaneStore, StateValidationError
+from vpn_control_plane.data.store import (
+    ConfigurationRevision,
+    ConfigurationSnapshot,
+    ControlPlaneStore,
+    RevisionConflictError,
+    StateValidationError,
+)
+from vpn_control_plane.data.subscription_types import (
+    ABROAD_SUBSCRIPTION_TYPE,
+    DEFAULT_SUBSCRIPTION_TYPE,
+    normalize_subscription_types,
+)
 
 __all__ = [
+    "ABROAD_SUBSCRIPTION_TYPE",
+    "DEFAULT_SUBSCRIPTION_TYPE",
     "CatalogInbound",
     "ClientRecord",
+    "ConfigurationRevision",
+    "ConfigurationSnapshot",
     "ControlPlaneState",
     "ControlPlaneStore",
     "ExternalCatalogInbound",
@@ -30,11 +47,15 @@ __all__ = [
     "NodeCatalogInbound",
     "NodeInboundRecord",
     "NodeRecord",
+    "RawConfiguration",
+    "RevisionConflictError",
     "StateValidationError",
     "SubscriptionMetadata",
+    "SubscriptionType",
     "build_inbound_catalog",
-    "effective_abroad_inbound_tags",
     "effective_inbound_tags",
+    "normalize_subscription_types",
     "parse_external_subscription_ref",
     "provisioned_inbound_tags",
+    "subscription_metadata",
 ]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import tarfile
 from collections.abc import Callable, Sequence
@@ -11,7 +12,7 @@ from pathlib import Path
 from vpn_control_plane.backup import secrets
 from vpn_control_plane.backup.data import BACKUP_DATA_FILE_NAME
 from vpn_control_plane.backup.nodes import collect_node_backup_files
-from vpn_control_plane.data.models import NodeRecord
+from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 from vpn_control_plane.xui import XuiNodeClient
 
 logger = logging.getLogger(__name__)
@@ -36,7 +37,6 @@ class FullBackup:
 
 async def build_full_backup(
     data_file: Path,
-    nodes: Sequence[NodeRecord],
     *,
     ssh_public_key: str | None,
     env_file: Path | None = None,
@@ -48,25 +48,46 @@ async def build_full_backup(
     if not ssh_public_key:
         raise secrets.SecretsBackupError(f"{secrets.BACKUP_SECRETS_ENV_KEY} is not set")
     now = now or datetime.now(UTC)
-    root = f"vpn-backup-{now:%Y%m%d-%H%M}"
+    state, nodes = await asyncio.to_thread(_capture_state, data_file, env_file, external_subscriptions_file)
+    node_files = await collect_node_backup_files(nodes, node_client_factory=node_client_factory)
+    state.extend((f"nodes/{name}", content) for name, content in node_files)
+    return await asyncio.to_thread(
+        _pack_backup,
+        state,
+        now=now,
+        ssh_public_key=ssh_public_key,
+        include_dir=include_dir,
+        nodes=",".join(f"{node.host}-{node.id}" for node in nodes),
+        node_errors=str(sum(name == "node-backup-errors.txt" for name, _ in node_files)),
+    )
 
-    state: list[tuple[str, bytes]] = []
+
+def _capture_state(
+    data_file: Path, env_file: Path | None, external_subscriptions_file: Path | None
+) -> tuple[list[tuple[str, bytes]], list[NodeRecord]]:
+    data, history, nodes = ControlPlaneStore(data_file).backup_snapshot()
+    state = [(BACKUP_DATA_FILE_NAME, data)]
+    state.extend((f"configuration-history/{name}", content) for name, content in history.items())
     for path, name in (
-        (data_file, BACKUP_DATA_FILE_NAME),
         (env_file, ".env"),
         (external_subscriptions_file, "external_subscriptions.resolved.json"),
     ):
         if path is not None and path.is_file():
             state.append((name, path.read_bytes()))
-    node_files = await collect_node_backup_files(nodes, node_client_factory=node_client_factory)
-    state.extend((f"nodes/{name}", content) for name, content in node_files)
+    return state, nodes
 
-    manifest = _manifest(
-        now,
-        ssh_public_key,
-        nodes=",".join(f"{node.host}-{node.id}" for node in nodes),
-        node_errors=str(sum(name == "node-backup-errors.txt" for name, _ in node_files)),
-    )
+
+def _pack_backup(
+    state: list[tuple[str, bytes]],
+    *,
+    now: datetime,
+    ssh_public_key: str,
+    include_dir: Path | None,
+    nodes: str,
+    node_errors: str,
+) -> FullBackup:
+    root = f"vpn-backup-{now:%Y%m%d-%H%M}"
+    manifest = _manifest(now, ssh_public_key, nodes=nodes, node_errors=node_errors)
     included = _list_included_files(include_dir) if include_dir is not None else []
 
     buffer = BytesIO()
@@ -161,7 +182,7 @@ def _tar_gz(files: Sequence[tuple[str, bytes]], now: datetime) -> bytes:
     buffer = BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
         for name, content in files:
-            _add_bytes(archive, name, content, now)
+            _add_bytes(archive, name, content, now, 0o600)
     return buffer.getvalue()
 
 

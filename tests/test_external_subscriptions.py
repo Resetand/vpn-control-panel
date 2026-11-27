@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -132,20 +133,24 @@ def test_resolve_reference_exact_and_regex_and_missing() -> None:
 
 
 def test_store_missing_and_corrupt_file_return_empty(tmp_path: Path) -> None:
-    assert ResolvedInboundsStore(tmp_path / "missing.json").load() == {}
+    sources = [ExternalSubscriptionRecord.model_validate(_blanc())]
+    assert ResolvedInboundsStore(tmp_path / "missing.json").load(sources) == {}
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{not json", encoding="utf-8")
-    assert ResolvedInboundsStore(corrupt).load() == {}
+    assert ResolvedInboundsStore(corrupt).load(sources) == {}
 
 
 def test_store_roundtrip(tmp_path: Path) -> None:
     path = tmp_path / "external_subscriptions_resolved.json"
     store = ResolvedInboundsStore(path)
-    store.save(_resolved())
+    source = ExternalSubscriptionRecord.model_validate(_blanc())
+    store.save(_resolved(), [source])
 
-    reloaded = store.load()
+    reloaded = store.load([source])
     assert reloaded["blanc"][0].slug == "вильнюс-литва-extra"
-    assert "updatedAt" in json.loads(path.read_text(encoding="utf-8"))["blanc"][0]
+    encoded = path.read_text(encoding="utf-8")
+    assert source.url not in encoded
+    assert "updatedAt" in json.loads(encoded)["sources"]["blanc"]["entries"][0]
 
 
 # --------------------------------------------------------------------------- state model validation
@@ -278,7 +283,9 @@ async def test_refresh_writes_file(tmp_path: Path) -> None:
     service = ExternalSubscriptionService(_settings(tmp_path), store, fetcher=fetch)
     await service.refresh_due()
 
-    resolved = ResolvedInboundsStore(tmp_path / "external_subscriptions_resolved.json").load()
+    resolved = ResolvedInboundsStore(tmp_path / "external_subscriptions_resolved.json").load(
+        store.load_state().external_subscriptions
+    )
     assert [r.slug for r in resolved["blanc"]] == ["finland-extra-whitelist-bravo"]
 
 
@@ -286,7 +293,11 @@ async def test_refresh_writes_file(tmp_path: Path) -> None:
 async def test_refresh_keeps_last_known_on_fetch_failure(tmp_path: Path) -> None:
     store = _service_data(tmp_path)
     cache = ResolvedInboundsStore(tmp_path / "external_subscriptions_resolved.json")
-    cache.save({"blanc": [ResolvedExternalInbound(slug="cached", label="C", uri="vless://cached", updated_at="t")]})
+    sources = store.load_state().external_subscriptions
+    cache.save(
+        {"blanc": [ResolvedExternalInbound(slug="cached", label="C", uri="vless://cached", updated_at="t")]},
+        sources,
+    )
 
     async def failing(url: str) -> str:
         raise RuntimeError("boom")
@@ -294,7 +305,7 @@ async def test_refresh_keeps_last_known_on_fetch_failure(tmp_path: Path) -> None
     service = ExternalSubscriptionService(_settings(tmp_path), store, fetcher=failing)
     await service.refresh_due()
 
-    assert cache.load()["blanc"][0].uri == "vless://cached"
+    assert cache.load(sources)["blanc"][0].uri == "vless://cached"
 
 
 @pytest.mark.asyncio
@@ -311,6 +322,72 @@ async def test_refresh_respects_interval_and_dedupes_url(tmp_path: Path) -> None
     await service.refresh_due()  # within 60-minute interval -> no refetch
 
     assert calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("url", "https://replacement.example.test/source"), ("inboundFilter", "Alternate")],
+)
+@pytest.mark.asyncio
+async def test_source_change_hides_previous_links_and_refetches_on_restart(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    settings = _settings(tmp_path)
+    store = _service_data(tmp_path)
+    subscription = SubscriptionService(
+        store,
+        public_base_url="https://example.test/s",
+        resolved_inbounds_path=settings.external_subscriptions_resolved_path,
+    )
+
+    async def original(url: str) -> str:
+        return "vless://original#Finland-Bravo\n"
+
+    await ExternalSubscriptionService(settings, store, fetcher=original).refresh_due()
+    assert len((await subscription.build("tok")).links) == 1
+    snapshot = store.snapshot()
+    snapshot.raw["externalSubscriptions"][0][field] = value
+    store.commit(snapshot.raw, expected_revision=snapshot.revision.id, actor="Owner", description="Replace source")
+
+    assert (await subscription.build("tok")).links == []
+    fetched: list[str] = []
+
+    async def replacement(url: str) -> str:
+        fetched.append(url)
+        return "vless://replacement#Finland-Bravo-Alternate\n"
+
+    await ExternalSubscriptionService(settings, store, fetcher=replacement).refresh_due()
+
+    assert fetched == [store.load_state().external_subscriptions[0].url]
+    [link] = (await subscription.build("tok")).links
+    assert link.startswith("vless://replacement")
+
+
+@pytest.mark.asyncio
+async def test_legacy_generated_cache_is_refetched_before_serving(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = _service_data(tmp_path)
+    write_json(
+        settings.external_subscriptions_resolved_path,
+        {
+            "blanc": [
+                {"slug": "bravo", "label": "Bravo", "uri": "vless://legacy", "updatedAt": datetime.now(UTC).isoformat()}
+            ]
+        },
+    )
+    subscription = SubscriptionService(
+        store,
+        public_base_url="https://example.test/s",
+        resolved_inbounds_path=settings.external_subscriptions_resolved_path,
+    )
+    assert (await subscription.build("tok")).links == []
+
+    async def fetch(url: str) -> str:
+        return "vless://verified#Finland-Bravo\n"
+
+    await ExternalSubscriptionService(settings, store, fetcher=fetch).refresh_due()
+    [link] = (await subscription.build("tok")).links
+    assert link.startswith("vless://verified")
 
 
 # --------------------------------------------------------------------------- end-to-end render resilience
@@ -339,7 +416,8 @@ async def test_subscription_render_resolves_refs_and_skips_missing(tmp_path: Pat
                     slug="стокгольм-швеция-extra", label="🇸🇪 Стокгольм", uri="vless://se", updated_at="t"
                 )
             ]
-        }
+        },
+        store.load_state().external_subscriptions,
     )
 
     service = SubscriptionService(store, public_base_url="https://example.test/s", resolved_inbounds_path=resolved_path)

@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from vpn_control_plane.data.subscription_types import (
+    DEFAULT_SUBSCRIPTION_TYPE,
+    normalize_subscription_types,
+    resolve_subscription_title,
+)
+
+SubscriptionTypeId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 
 
 class StateModel(BaseModel):
@@ -132,8 +140,9 @@ class ClientRecord(StateModel):
     telegram_id: str | None = Field(default=None, alias="telegramId")
     sub_id: str | None = Field(default=None, alias="subId")
     legacy_sub_id: str | None = Field(default=None, alias="legacySubId")
-    inbound_tags: list[str] | None = Field(default=None, alias="inboundTags")
-    abroad_inbound_tags: list[str] | None = Field(default=None, alias="abroadInboundTags")
+    subscription_inbounds: dict[SubscriptionTypeId, list[str]] = Field(
+        default_factory=dict, alias="subscriptionInbounds", exclude_if=lambda overrides: not overrides
+    )
 
     @field_validator("id", "telegram_id", "sub_id", "legacy_sub_id")
     @classmethod
@@ -142,12 +151,10 @@ class ClientRecord(StateModel):
             return None
         return _strip_nonempty(value, "identifier")
 
-    @field_validator("inbound_tags", "abroad_inbound_tags")
+    @field_validator("subscription_inbounds")
     @classmethod
-    def strip_inbound_tags(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        return [_strip_nonempty(tag, "inbound tag") for tag in value]
+    def strip_inbound_tags(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        return {type_id: _strip_inbound_tags(tags) for type_id, tags in value.items()}
 
     @property
     def effective_sub_id(self) -> str:
@@ -174,6 +181,26 @@ class SubscriptionMetadata(StateModel):
     routing_enable: bool | None = Field(default=None, alias="routingEnable")
 
 
+class SubscriptionType(SubscriptionMetadata):
+    label: Annotated[str, Field(min_length=1)]
+    inbound_tags: list[str] = Field(alias="inboundTags")
+
+    @field_validator("label")
+    @classmethod
+    def strip_label(cls, value: str) -> str:
+        return _strip_nonempty(value, "subscription type label")
+
+    @field_validator("inbound_tags")
+    @classmethod
+    def strip_tags(cls, value: list[str]) -> list[str]:
+        return _strip_inbound_tags(value)
+
+    @field_validator("profile_title", mode="before")
+    @classmethod
+    def apply_legacy_title_suffix(cls, value: Any) -> Any:
+        return resolve_subscription_title(value)
+
+
 class ControlPlaneState(StateModel):
     nodes: list[NodeRecord] = Field(default_factory=list)
     external_inbounds: list[ExternalInboundRecord] = Field(default_factory=list, alias="externalInbounds")
@@ -181,16 +208,21 @@ class ControlPlaneState(StateModel):
         default_factory=list, alias="externalSubscriptions"
     )
     clients: list[ClientRecord] = Field(default_factory=list)
-    default_client_inbound_tags: list[str] = Field(default_factory=list, alias="defaultClientInboundTags")
-    default_client_abroad_inbound_tags: list[str] | None = Field(default=None, alias="defaultClientAbroadInboundTags")
-    subscription: SubscriptionMetadata = Field(default_factory=SubscriptionMetadata)
+    subscription_types: dict[SubscriptionTypeId, SubscriptionType] = Field(alias="subscriptionTypes")
 
-    @field_validator("default_client_inbound_tags", "default_client_abroad_inbound_tags")
+    @model_validator(mode="before")
     @classmethod
-    def strip_default_tags(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        return [_strip_nonempty(tag, "inbound tag") for tag in value]
+    def project_legacy_subscriptions(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return normalize_subscription_types(value)
+        return value
+
+    @field_validator("subscription_types")
+    @classmethod
+    def require_default_type(cls, value: dict[str, SubscriptionType]) -> dict[str, SubscriptionType]:
+        if DEFAULT_SUBSCRIPTION_TYPE not in value:
+            raise ValueError("subscriptionTypes must include default")
+        return value
 
     @model_validator(mode="after")
     def validate_inbound_tags(self) -> ControlPlaneState:
@@ -237,18 +269,16 @@ class ControlPlaneState(StateModel):
                 except re.error as exc:
                     raise ValueError(f"externalInbounds[{external_inbound.tag}].uri has invalid regex: {exc}") from exc
 
-        self._validate_tag_list("defaultClientInboundTags", self.default_client_inbound_tags, known_tags)
-        if self.default_client_abroad_inbound_tags is not None:
+        for type_id, subscription_type in self.subscription_types.items():
             self._validate_tag_list(
-                "defaultClientAbroadInboundTags", self.default_client_abroad_inbound_tags, known_tags
+                f"subscriptionTypes[{type_id}].inboundTags", subscription_type.inbound_tags, known_tags
             )
         for client in self.clients:
-            if client.inbound_tags is not None:
-                self._validate_tag_list(f"clients[{client.id}].inboundTags", client.inbound_tags, known_tags)
-            if client.abroad_inbound_tags is not None:
-                self._validate_tag_list(
-                    f"clients[{client.id}].abroadInboundTags", client.abroad_inbound_tags, known_tags
-                )
+            for type_id, tags in client.subscription_inbounds.items():
+                label = f"clients[{client.id}].subscriptionInbounds[{type_id}]"
+                if type_id not in self.subscription_types:
+                    raise ValueError(f"{label} references unknown subscription type: {type_id}")
+                self._validate_tag_list(label, tags, known_tags)
         return self
 
     @staticmethod
@@ -286,26 +316,26 @@ def build_inbound_catalog(state: ControlPlaneState) -> dict[str, CatalogInbound]
     return catalog
 
 
-def effective_inbound_tags(state: ControlPlaneState, client: ClientRecord) -> list[str]:
-    if client.inbound_tags is not None:
-        return list(client.inbound_tags)
-    return list(state.default_client_inbound_tags)
+def effective_inbound_tags(
+    state: ControlPlaneState, client: ClientRecord, type_id: str = DEFAULT_SUBSCRIPTION_TYPE
+) -> list[str]:
+    subscription_type = state.subscription_types[type_id]
+    return list(client.subscription_inbounds.get(type_id, subscription_type.inbound_tags))
 
 
-def effective_abroad_inbound_tags(state: ControlPlaneState, client: ClientRecord) -> list[str]:
-    """Inbounds of the abroad subscription. The client's regular inboundTags are deliberately
-    ignored: abroad falls back to the global abroad list, then to the global default list."""
-    if client.abroad_inbound_tags is not None:
-        return list(client.abroad_inbound_tags)
-    if state.default_client_abroad_inbound_tags is not None:
-        return list(state.default_client_abroad_inbound_tags)
-    return list(state.default_client_inbound_tags)
+def subscription_metadata(state: ControlPlaneState, type_id: str) -> SubscriptionMetadata:
+    subscription_type = state.subscription_types[type_id]
+    return SubscriptionMetadata.model_validate(
+        subscription_type.model_dump(include=set(SubscriptionMetadata.model_fields))
+    )
 
 
 def provisioned_inbound_tags(state: ControlPlaneState, client: ClientRecord) -> list[str]:
-    """Every inbound the client must exist on: both its regular and abroad subscriptions."""
-    tags = effective_inbound_tags(state, client)
-    return tags + [tag for tag in effective_abroad_inbound_tags(state, client) if tag not in tags]
+    return list(
+        dict.fromkeys(
+            tag for type_id in state.subscription_types for tag in effective_inbound_tags(state, client, type_id)
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -339,3 +369,7 @@ def _strip_nonempty(value: str, label: str) -> str:
     if not value:
         raise ValueError(f"{label} must not be empty")
     return value
+
+
+def _strip_inbound_tags(tags: list[str]) -> list[str]:
+    return [_strip_nonempty(tag, "inbound tag") for tag in tags]
