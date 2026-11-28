@@ -127,7 +127,7 @@ export interface Preview {
   affected: Array<{ id: string; profiles: string[] }>;
 }
 
-export type ApplicationStatus = "unverified" | "complete" | "partial";
+export type ApplicationStatus = "not_requested" | "unverified" | "complete" | "partial";
 
 export interface ApplicationRow {
   name: string;

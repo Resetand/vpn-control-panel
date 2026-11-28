@@ -509,6 +509,16 @@ test('a freshly loaded partial application can retry the current revision', asyn
   assert.doesNotMatch(document.body.textContent, /Узел недоступен/);
 });
 
+test('opening an imported configuration shows neither an application warning nor a retry', async () => {
+  mockApi(path => {
+    assert.equal(path, '/state');
+    return Response.json(state({ application: { status: 'not_requested', results: [] } }));
+  });
+  await render(react.createElement(App));
+  await waitFor(() => assert.match(document.body.textContent, /Профиль подписки/));
+  assert.doesNotMatch(document.body.textContent, /повторить применение|применение завершилось|применение не проверено|Версия 1 применена/i);
+});
+
 test('an unverified revision retains the retry action without implying success', async () => {
   const published = state({ revision: 8, application: { status: 'unverified', results: [] } });
   mockApi(path => {

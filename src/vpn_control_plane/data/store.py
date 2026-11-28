@@ -68,7 +68,7 @@ class ControlPlaneStore:
     def data_file(self) -> Path:
         return self._data_file
 
-    def read_application(self, revision_id: int) -> RawConfiguration:
+    def read_application(self, revision_id: int) -> RawConfiguration | None:
         path = self._files.history / f"apply-{revision_id}"
         try:
             report = _parse_json_object(path.read_bytes(), path)
@@ -78,7 +78,7 @@ class ControlPlaneStore:
                 return report
             raise ValueError("invalid application result")
         except FileNotFoundError:
-            pass
+            return None
         except (OSError, ValueError):
             logger.warning("Could not read application result for revision %d", revision_id)
         return {"status": "unverified", "results": []}

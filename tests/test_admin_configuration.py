@@ -805,9 +805,27 @@ def test_client_creation_requires_stable_identity(panel: TestClient, path: str) 
     assert panel.get("/admin/api/state").json() == baseline
 
 
+def test_only_revisions_with_an_expected_or_recorded_application_warn(panel: TestClient) -> None:
+    store = cast(FastAPI, panel.app).state.store
+    state_url = "/admin/api/state"
+    assert panel.get(state_url).raise_for_status().json()["application"]["status"] == "not_requested"
+
+    store.update_subscription("announce", "hello", actor="Telegram", description="Объявление обновлено")
+    assert panel.get(state_url).raise_for_status().json()["application"]["status"] == "not_requested"
+
+    # A manual retry can also be interrupted on a revision created outside the panel.
+    snap = store.snapshot()
+    store.write_application(snap.revision.id, {"status": "unverified", "results": []})
+    assert panel.get(state_url).raise_for_status().json()["application"]["status"] == "unverified"
+
+    # A panel save publishes the revision before applying it to external services.
+    store.update_subscription("announce", "changed", actor="Владелец", description="Изменение настроек")
+    assert panel.get(state_url).raise_for_status().json()["application"]["status"] == "unverified"
+
+
 def test_partial_application_survives_replay_and_full_retry(panel: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     baseline = panel.get("/admin/api/state").json()
-    assert baseline["application"] == {"status": "unverified", "results": []}
+    assert baseline["application"] == {"status": "not_requested", "results": []}
     healthy = False
     calls = []
 

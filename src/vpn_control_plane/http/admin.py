@@ -41,6 +41,7 @@ from vpn_control_plane.data.models import (
     effective_inbound_tags,
     parse_external_subscription_ref,
 )
+from vpn_control_plane.data.revisions import ConfigurationRevision
 from vpn_control_plane.data.store import ControlPlaneStore, RevisionConflictError
 from vpn_control_plane.data.subscription_types import DEFAULT_SUBSCRIPTION_TYPE, normalize_subscription_types
 from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, match_reference
@@ -159,14 +160,26 @@ def make_admin_router(
             "matches": matches,
         }
 
-    @api.get("/state")
-    def read_configuration() -> Document:
+    def application_report(revision: ConfigurationRevision) -> Document:
+        report = store.read_application(revision.id)
+        if report is not None:
+            return report
+        # Only a panel save schedules an apply as part of publishing the revision.
+        return {"status": "unverified" if revision.actor == OWNER else "not_requested", "results": []}
+
+    def published_configuration() -> Document:
         snapshot = store.snapshot()
         state = store.validate_raw(snapshot.raw)
         return {
             **configuration_view(snapshot.revision.id, state, state),
-            "application": store.read_application(snapshot.revision.id),
+            "application": application_report(snapshot.revision),
         }
+
+    @api.get("/state")
+    async def read_configuration() -> Document:
+        # An in-flight save or retry can still be writing its result.
+        async with apply_lock:
+            return await asyncio.to_thread(published_configuration)
 
     async def apply_configuration(before: ControlPlaneState | None, after: ControlPlaneState) -> list[Document]:
         sources = {p.name: p for p in before.external_subscriptions} if before else {}
@@ -325,10 +338,13 @@ def make_admin_router(
                 )
             except RevisionConflictError:
                 raise HTTPException(409, "Конфигурация изменилась. Обновите предпросмотр.") from None
-            report = await asyncio.to_thread(store.read_application, revision)
-            if saved.id != revision:
+            if saved.id == revision:
+                report = await asyncio.to_thread(application_report, saved)
+            else:
                 # A delta can rely only on a previously confirmed configuration.
-                needs_full_apply = report["status"] != "complete" and (before.nodes or before.external_subscriptions)
+                previous_report = await asyncio.to_thread(store.read_application, revision)
+                confirmed = previous_report is not None and previous_report["status"] == "complete"
+                needs_full_apply = not confirmed and (before.nodes or before.external_subscriptions)
                 report = await apply_revision(saved.id, None if needs_full_apply else before, proposed.state)
             return {
                 "revision": saved.id,

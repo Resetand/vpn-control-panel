@@ -513,8 +513,10 @@ function Console({
             </Alert>
           )}
           {application &&
-            (application.status !== "complete" ||
-              recentApplication?.revision === application.revision) && (
+            (application.status === "partial" ||
+              application.status === "unverified" ||
+              (application.status === "complete" &&
+                recentApplication?.revision === application.revision)) && (
               <ApplicationReport
                 {...application}
                 request={requestAdmin}
@@ -756,7 +758,7 @@ function applicationFromResponse(result: Application): ApplicationState {
       ? "partial"
       : results.length
         ? "complete"
-        : "unverified");
+        : "not_requested");
   return { results, status };
 }
 
@@ -766,10 +768,6 @@ function publishedApplication(
 ) {
   if (recent && (!live || recent.revision > live.revision))
     return { revision: recent.revision, ...applicationFromResponse(recent) };
-  if (!live) return undefined;
-  const status = live.application ?? {
-    status: "unverified" as const,
-    results: [],
-  };
-  return { revision: live.revision, ...status };
+  if (!live?.application) return undefined;
+  return { revision: live.revision, ...live.application };
 }
