@@ -6,7 +6,7 @@ services:
     env_file:
       - ${VPN_ENV_FILE:-.env}
     environment:
-      VPN_DATA_FILE: /app/data/latest.json
+      VPN_DATA_FILE: /app/data/control-plane.db
       BACKUP_INCLUDE_DIR: /app/backup-include
       FORWARDED_ALLOW_IPS: "127.0.0.1,${VPN_COMPOSE_NETWORK_PREFIX:-172.30.94}.3"
     networks:
@@ -41,8 +41,13 @@ services:
     ports:
       - "${VPN_SUBSCRIPTION_PORT:-443}:${VPN_SUBSCRIPTION_PORT:-443}"
       - "${VPN_ADMIN_PORT:-433}:${VPN_ADMIN_PORT:-433}"
-    env_file:
-      - ${VPN_ENV_FILE:-.env}
+    environment:
+      - VPN_SUBSCRIPTION_DOMAIN
+      - VPN_SUBSCRIPTION_PORT
+      - VPN_SUBSCRIPTION_ROUTE
+      - VPN_SUBSCRIPTION_LEGACY_ROUTES
+      - VPN_ADMIN_PORT
+      - VPN_ADMIN_PATH
     entrypoint:
       - /bin/sh
       - -c
@@ -60,7 +65,7 @@ services:
     env_file:
       - ${VPN_ENV_FILE:-.env}
     environment:
-      VPN_DATA_FILE: /app/data/latest.json
+      VPN_DATA_FILE: /app/data/control-plane.db
     volumes:
       - .:/app
       - type: bind

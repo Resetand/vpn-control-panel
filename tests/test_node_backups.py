@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import tarfile
-from io import BytesIO
 from typing import Any, cast
 
 import pytest
 
-from vpn_control_plane.backup import build_node_backup_archive
+from vpn_control_plane.backup import collect_node_backup_files
 from vpn_control_plane.data import NodeRecord
 
 
@@ -39,25 +37,14 @@ class FakeXuiNodeClient:
 
 
 @pytest.mark.asyncio
-async def test_build_node_backup_archive_contains_database_and_config_per_available_node() -> None:
-    backup = await build_node_backup_archive(
+async def test_collects_database_and_config_from_available_nodes_and_reports_errors() -> None:
+    files = await collect_node_backup_files(
         [node(1, "eu.example.test"), node(2, "msk.example.test")],
         node_client_factory=cast(Any, FakeXuiNodeClient),
     )
 
-    with tarfile.open(fileobj=BytesIO(backup), mode="r:gz") as archive:
-        names = sorted(archive.getnames())
-        assert names == [
-            "eu.example.test-1-x-ui.db",
-            "eu.example.test-1-xray-config.json",
-            "node-backup-errors.txt",
-        ]
-        db_file = archive.extractfile("eu.example.test-1-x-ui.db")
-        config_file = archive.extractfile("eu.example.test-1-xray-config.json")
-        errors_file = archive.extractfile("node-backup-errors.txt")
-        assert db_file is not None
-        assert config_file is not None
-        assert errors_file is not None
-        assert db_file.read() == b"db-1"
-        assert config_file.read() == b"config-1"
-        assert "node 2 (msk.example.test): node is down" in errors_file.read().decode("utf-8")
+    assert dict(files) == {
+        "eu.example.test-1-x-ui.db": b"db-1",
+        "eu.example.test-1-xray-config.json": b"config-1",
+        "node-backup-errors.txt": b"node 2 (msk.example.test): node is down\n",
+    }

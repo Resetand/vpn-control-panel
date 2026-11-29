@@ -3,9 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import json
-import tarfile
-from io import BytesIO
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -13,10 +10,9 @@ from typing import Any, cast
 
 import pytest
 from aiogram.enums import ChatMemberStatus
-from pydantic import SecretStr
 
 import vpn_control_plane.backup.secrets as backup_secrets
-from vpn_control_plane.backup import build_data_backup
+from storage import seed_store
 from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ClientRecord, ControlPlaneStore, subscription_metadata
 from vpn_control_plane.provisioning import ProvisioningResult
@@ -51,12 +47,12 @@ JsonObject = dict[str, Any]
 
 
 def write_json(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value), encoding="utf-8")
+    seed_store(path, cast(dict[str, Any], value), token_salt="global-salt")
 
 
 def prepare_store(tmp_path: Path, *, subscription: JsonObject | None = None) -> ControlPlaneStore:
     write_json(
-        tmp_path / "data.json",
+        tmp_path / "control-plane.db",
         {
             "nodes": [],
             "externalInbounds": [],
@@ -65,7 +61,7 @@ def prepare_store(tmp_path: Path, *, subscription: JsonObject | None = None) -> 
             "subscription": subscription or {},
         },
     )
-    return ControlPlaneStore(tmp_path / "data.json")
+    return ControlPlaneStore(tmp_path / "control-plane.db")
 
 
 def settings(
@@ -76,12 +72,11 @@ def settings(
     telegram_proxy_url: str | None = None,
 ) -> Settings:
     values = {
-        "VPN_DATA_FILE": str(tmp_path / "data.json"),
+        "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
         "VPN_SUBSCRIPTION_ROUTE": "/s/",
         "VPN_SUBSCRIPTION_DOMAIN": "example.test",
         "VPN_SUBSCRIPTION_PORT": "443",
         "VPN_SUBSCRIPTION_TOKEN_SALT": "global-salt",
-        "VPN_TELEGRAM_BOT_TOKEN": "token",
         "VPN_TELEGRAM_ALLOWED_USER_IDS": "100,200",
         "VPN_TELEGRAM_ADMIN_IDS": "1",
     }
@@ -179,9 +174,6 @@ def services(
         subscription=SubscriptionService(
             store,
             public_base_url=app_settings.public_subscription_base_url,
-            token_salt=app_settings.subscription_token_salt.get_secret_value()
-            if app_settings.subscription_token_salt
-            else None,
         ),
         store=store,
     )
@@ -205,10 +197,9 @@ def test_access_control_helpers(tmp_path: Path) -> None:
 def test_start_access_policy_denies_all_when_allowed_users_are_unset(tmp_path: Path) -> None:
     app_settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ALLOWED_USER_IDS": "",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
@@ -221,9 +212,8 @@ def test_start_access_policy_denies_all_when_allowed_users_are_unset(tmp_path: P
 def test_start_access_policy_supports_wildcard_allowed_users(tmp_path: Path) -> None:
     app_settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ALLOWED_USER_IDS": "*",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
@@ -313,19 +303,6 @@ def test_routing_validation_rejects_wrong_prefix_or_invalid_payload() -> None:
     assert not is_valid_happ_routing("happ://routing/onadd/eyJicm9rZW4i")
 
 
-def test_build_data_backup_contains_only_control_plane_json_files(tmp_path: Path) -> None:
-    store = prepare_store(tmp_path, subscription={"announce": "Maintenance"})
-    write_json(tmp_path / "runtime-cache.json", {"ignored": True})
-
-    backup = build_data_backup(store.data_file)
-
-    with tarfile.open(fileobj=BytesIO(backup), mode="r:gz") as archive:
-        assert sorted(archive.getnames()) == ["data.json"]
-        data_file = archive.extractfile("data.json")
-        assert data_file is not None
-        assert json.loads(data_file.read().decode("utf-8"))["subscription"] == {"announce": "Maintenance"}
-
-
 @pytest.mark.asyncio
 async def test_start_denies_unauthorized_user_without_provisioning(tmp_path: Path) -> None:
     provisioning = FakeProvisioning()
@@ -370,7 +347,9 @@ async def test_abroad_provisions_allowed_user_and_sends_abroad_url(tmp_path: Pat
 async def test_abroad_without_configured_type_does_not_issue_a_link(tmp_path: Path) -> None:
     provisioning = FakeProvisioning()
     bot_services = services(tmp_path, provisioning)
-    write_json(tmp_path / "data.json", {"subscriptionTypes": {"default": {"label": "Основная", "inboundTags": []}}})
+    write_json(
+        tmp_path / "control-plane.db", {"subscriptionTypes": {"default": {"label": "Основная", "inboundTags": []}}}
+    )
     message = FakeMessage("/abroad", 100)
     await handle_abroad(cast(Any, message), bot_services)
     assert provisioning.telegram_calls == []
@@ -413,10 +392,9 @@ async def test_help_status_id_and_plain_text_have_minimal_responses(tmp_path: Pa
 async def test_start_uses_allowed_chat_membership_when_configured(tmp_path: Path) -> None:
     app_settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/sub/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ALLOWED_CHAT_ID": "-100123",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
@@ -435,10 +413,9 @@ async def test_start_uses_allowed_chat_membership_when_configured(tmp_path: Path
 async def test_start_denies_non_member_when_allowed_chat_is_configured(tmp_path: Path) -> None:
     app_settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/sub/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ALLOWED_CHAT_ID": "-100123",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
@@ -529,7 +506,7 @@ async def test_announce_and_unannounce_only_change_the_default_subscription(tmp_
         "abroad": "Travel notice",
         "work": "Internal notice",
     }
-    assert [revision.actor for revision in bot_services.store.list_revisions()] == ["Telegram", "Telegram", "Система"]
+    assert [revision.actor for revision in bot_services.store.list_revisions(limit=2)] == ["Telegram", "Telegram"]
 
 
 @pytest.mark.asyncio
@@ -692,7 +669,7 @@ async def test_create_bot_sends_requests_through_configured_proxy(tmp_path: Path
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     proxied_settings = settings(tmp_path, telegram_proxy_url=f"socks5://tg:secret@127.0.0.1:{port}")
-    bot = create_bot(proxied_settings.model_copy(update={"telegram_bot_token": SecretStr("123456:test-token")}))
+    bot = create_bot(proxied_settings, "123456:test-token")
     try:
         # The fake proxy refuses CONNECT; only what reached it matters here.
         with contextlib.suppress(Exception):

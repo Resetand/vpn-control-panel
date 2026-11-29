@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -10,9 +9,11 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from dotenv import dotenv_values
 
-from vpn_control_plane.backup import SecretsBackupError, build_full_backup
+from vpn_control_plane.backup import BACKUP_DATA_FILE_NAME, SecretsBackupError, build_full_backup
 from vpn_control_plane.backup.secrets import ssh_public_key_fingerprint
+from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 
 NOW = datetime(2026, 11, 13, 0, 10, tzinfo=UTC)
@@ -65,22 +66,25 @@ def run_decrypt(root: Path, home: Path, *args: str) -> subprocess.CompletedProce
     )
 
 
+def configuration(node_record: NodeRecord, *, announce: str | None = None) -> dict:
+    return {
+        "nodes": [node_record.model_dump(by_alias=True)],
+        "subscriptionTypes": {"default": {"label": "Основная", "inboundTags": [], "announce": announce}},
+    }
+
+
 @pytest.fixture
 def control_plane_files(tmp_path: Path) -> dict[str, Path]:
-    data_file = tmp_path / "data" / "latest.json"
-    ControlPlaneStore(data_file).restore(
-        {"nodes": [node(1, "eu.example.test").model_dump(by_alias=True)], "clients": []}
-    )
+    data_file = tmp_path / "data" / "control-plane.db"
+    ControlPlaneStore(data_file).restore(configuration(node(1, "eu.example.test")))
     env_file = tmp_path / ".env"
-    env_file.write_text("VPN_TELEGRAM_BOT_TOKEN=secret\n", encoding="utf-8")
-    resolved = tmp_path / "data" / "external_subscriptions.resolved.json"
-    resolved.write_text("{}", encoding="utf-8")
+    env_file.write_text("VPN_SUBSCRIPTION_DOMAIN=example.test\nVPN_STORAGE_KEY=stale-key\n", encoding="utf-8")
     include_dir = tmp_path / "include"
     (include_dir / "monitoring").mkdir(parents=True)
     (include_dir / "monitoring" / ".state.tar.gz.age.tmp").write_bytes(b"half-written")
     (include_dir / "control-plane").mkdir()
     (include_dir / "control-plane" / "manifest.txt").write_text("spoofed", encoding="utf-8")
-    return {"data": data_file, "env": env_file, "resolved": resolved, "include": include_dir}
+    return {"data": data_file, "env": env_file, "include": include_dir}
 
 
 def add_monitoring_part(include_dir: Path, public_key: str, work: Path) -> None:
@@ -101,12 +105,16 @@ def add_monitoring_part(include_dir: Path, public_key: str, work: Path) -> None:
 
 
 async def build(files: dict[str, Path], ssh_public_key: str | None) -> bytes:
+    settings = Settings(
+        _env_file=None,
+        VPN_DATA_FILE=files["data"],
+        BACKUP_SECRETS_SSH_KEY=ssh_public_key,
+        BACKUP_SECRETS_ENV_FILE=files["env"],
+        BACKUP_INCLUDE_DIR=files["include"],
+    )
     backup = await build_full_backup(
-        files["data"],
-        ssh_public_key=ssh_public_key,
-        env_file=files["env"],
-        external_subscriptions_file=files["resolved"],
-        include_dir=files["include"],
+        settings,
+        ControlPlaneStore.from_settings(settings),
         node_client_factory=cast(Any, FakeXuiNodeClient),
         now=NOW,
     )
@@ -146,9 +154,12 @@ async def test_full_backup_has_uniform_parts_and_decrypts_with_the_key_found_in_
 
     assert result.returncode == 0, result.stderr
     state = root / "control-plane" / "state"
-    assert (state / "data.json").read_bytes() == control_plane_files["data"].read_bytes()
-    assert (state / ".env").read_bytes() == control_plane_files["env"].read_bytes()
-    assert (state / "external_subscriptions.resolved.json").read_text(encoding="utf-8") == "{}"
+    recovered_env = dotenv_values(state / ".env")
+    assert recovered_env["VPN_SUBSCRIPTION_DOMAIN"] == "example.test"
+    assert recovered_env["VPN_STORAGE_KEY"] == os.environ["VPN_STORAGE_KEY"]
+    recovered = ControlPlaneStore(state / BACKUP_DATA_FILE_NAME, key=recovered_env["VPN_STORAGE_KEY"])
+    assert recovered.snapshot() == ControlPlaneStore(control_plane_files["data"]).snapshot()
+    assert (state / ".env").stat().st_mode & 0o777 == 0o600
     assert (state / "nodes" / "eu.example.test-1-x-ui.db").read_bytes() == b"db-1"
     assert (state / "nodes" / "eu.example.test-1-xray-config.json").read_bytes() == b"config-1"
     assert (root / "monitoring" / "state" / "grafana.db").read_bytes() == b"grafana"
@@ -157,13 +168,9 @@ async def test_full_backup_has_uniform_parts_and_decrypts_with_the_key_found_in_
 @pytest.mark.asyncio
 async def test_encrypted_backup_restores_configuration_captured_before_node_download(tmp_path: Path) -> None:
     key, public_key = generate_key(tmp_path / "key")
-    data_file = tmp_path / "data" / "latest.json"
+    data_file = tmp_path / "data" / "control-plane.db"
     store = ControlPlaneStore(data_file)
-    store.restore(
-        {"nodes": [node(1, "eu.example.test").model_dump(by_alias=True)], "subscription": {"announce": "Initial"}}
-    )
-    resolved_cache = data_file.with_name("external_subscriptions.resolved.json")
-    resolved_cache.write_text("{}", encoding="utf-8")
+    store.restore(configuration(node(1, "eu.example.test"), announce="Initial"))
     (data_file.parent / "admin-sessions.sqlite3").write_bytes(b"session data")
     initial = store.snapshot()
     store.update_subscription("announce", "Saved", actor="Owner", description="Announcement updated")
@@ -177,82 +184,38 @@ async def test_encrypted_backup_restores_configuration_captured_before_node_down
             store.commit(live.raw, expected_revision=live.revision.id, actor="Owner", description="Node replaced")
             return await super().get_database_backup()
 
-    backup = await build_full_backup(
-        data_file,
-        ssh_public_key=public_key,
-        external_subscriptions_file=resolved_cache,
-        node_client_factory=cast(Any, UpdatingNode),
-        now=NOW,
+    settings = Settings(
+        _env_file=None,
+        VPN_DATA_FILE=data_file,
+        BACKUP_SECRETS_SSH_KEY=public_key,
+        BACKUP_SECRETS_ENV_FILE=tmp_path / "missing.env",
     )
+    backup = await build_full_backup(settings, store, node_client_factory=cast(Any, UpdatingNode), now=NOW)
     root = extract(backup.content, tmp_path / "out")
     restored = run_decrypt(root, tmp_path, "-i", str(key))
 
     assert restored.returncode == 0, restored.stderr
     state = root / "control-plane" / "state"
-    assert json.loads((state / "data.json").read_bytes()) == before_backup.raw
     assert "nodes=eu.example.test-1\n" in (root / "control-plane" / "manifest.txt").read_text()
     assert [file.name for file in (state / "nodes").glob("*-x-ui.db")] == ["eu.example.test-1-x-ui.db"]
-    history = state / "configuration-history"
-    assert {path.name for path in history.iterdir()} == {
-        f"{initial.revision.id}.json",
-        f"{before_backup.revision.id}.json",
-    }
-    for snapshot in (initial, before_backup):
-        captured = history / f"{snapshot.revision.id}.json"
-        assert json.loads(captured.read_bytes())["raw"] == snapshot.raw
-        assert captured.stat().st_mode & 0o777 == 0o600
     assert not (state / "admin-sessions.sqlite3").exists()
     assert store.load_nodes()[0].host == "new.example.test"
 
-    (state / ".data.json.history").symlink_to(history.name, target_is_directory=True)
-    destination = tmp_path / "recovered"
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "vpn_control_plane.data.migrate",
-            "--source",
-            str(state / "data.json"),
-            "--destination",
-            str(destination),
-            "--external-subscriptions-resolved-file",
-            resolved_cache.name,
-        ],
-        check=True,
-        capture_output=True,
-    )
-    recovered = ControlPlaneStore(destination / "latest.json")
+    recovered_key = dotenv_values(state / ".env")["VPN_STORAGE_KEY"]
+    assert recovered_key is not None
+    destination = tmp_path / "recovered.db"
+    with (state / BACKUP_DATA_FILE_NAME).open("rb") as stream:
+        subprocess.run(
+            [sys.executable, "-m", "vpn_control_plane.backup", "restore", "--offline"],
+            check=True,
+            capture_output=True,
+            stdin=stream,
+            env={**os.environ, "VPN_DATA_FILE": str(destination), "VPN_STORAGE_KEY": recovered_key},
+        )
+    recovered = ControlPlaneStore(destination, key=recovered_key)
     assert recovered.snapshot() == before_backup
     assert recovered.list_revisions() == [before_backup.revision, initial.revision]
     assert recovered.read_revision(initial.revision.id) == initial
-    assert (destination / resolved_cache.name).read_bytes() == resolved_cache.read_bytes()
-
-
-@pytest.mark.asyncio
-async def test_full_backup_uses_nodes_in_captured_configuration(tmp_path: Path) -> None:
-    key, public_key = generate_key(tmp_path / "key")
-    path = tmp_path / "data" / "latest.json"
-    earlier = node(1, "old.example.test")
-    current = node(2, "current.example.test")
-    store = ControlPlaneStore(path)
-    checkpoint = store.restore({"nodes": [earlier.model_dump(by_alias=True)]}).id
-    store.commit(
-        {"nodes": [current.model_dump(by_alias=True)]},
-        expected_revision=checkpoint,
-        actor="Owner",
-        description="Node replaced",
-    )
-
-    backup = await build_full_backup(
-        path, ssh_public_key=public_key, node_client_factory=cast(Any, FakeXuiNodeClient), now=NOW
-    )
-    root = extract(backup.content, tmp_path / "out")
-    restored = run_decrypt(root, tmp_path, "-i", str(key))
-
-    assert restored.returncode == 0, restored.stderr
-    assert "nodes=current.example.test-2\n" in (root / "control-plane" / "manifest.txt").read_text()
-    state = root / "control-plane" / "state"
-    assert (state / "nodes" / "current.example.test-2-x-ui.db").read_bytes() == b"db-2"
 
 
 @pytest.mark.asyncio
@@ -270,7 +233,7 @@ async def test_decrypt_takes_an_explicit_key_and_names_the_missing_one(
     assert ssh_public_key_fingerprint(public_key) in missing.stderr
     assert "backup@test" in missing.stderr
     assert explicit.returncode == 0, explicit.stderr
-    assert (root / "control-plane" / "state" / "data.json").is_file()
+    assert (root / "control-plane" / "state" / BACKUP_DATA_FILE_NAME).is_file()
 
 
 @pytest.mark.asyncio
@@ -287,7 +250,7 @@ async def test_decrypt_restores_the_parts_it_can_and_names_the_rest(
 
     assert result.returncode == 1
     assert "not decrypted: monitoring" in result.stderr
-    assert (root / "control-plane" / "state" / "data.json").is_file()
+    assert (root / "control-plane" / "state" / BACKUP_DATA_FILE_NAME).is_file()
 
 
 def test_fingerprint_matches_ssh_keygen(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from aiogram import Bot
@@ -18,13 +19,7 @@ REPORT_CAPTION = (
 
 
 async def send_telegram_backup_report(settings: Settings, store: ControlPlaneStore, bot: Bot) -> None:
-    backup = await build_full_backup(
-        store.data_file,
-        ssh_public_key=settings.backup_secrets_ssh_key,
-        env_file=settings.backup_secrets_env_file,
-        external_subscriptions_file=settings.external_subscriptions_resolved_path,
-        include_dir=settings.backup_include_dir,
-    )
+    backup = await build_full_backup(settings, store)
     for admin_id in sorted(settings.admin_telegram_ids):
         await bot.send_document(
             chat_id=int(admin_id),
@@ -34,7 +29,11 @@ async def send_telegram_backup_report(settings: Settings, store: ControlPlaneSto
 
 
 async def send_telegram_backup_report_to_admins(settings: Settings, store: ControlPlaneStore) -> None:
-    bot = create_bot(settings)
+    token = await asyncio.to_thread(store.telegram_token)
+    if not token:
+        logger.warning("Telegram report skipped: bot token is missing")
+        return
+    bot = create_bot(settings, token)
     try:
         try:
             await send_telegram_backup_report(settings, store, bot)

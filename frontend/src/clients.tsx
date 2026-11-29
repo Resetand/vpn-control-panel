@@ -45,6 +45,7 @@ export function ClientsPage() {
   const { state, live } = useAdmin();
   const [query, setQuery] = useState("");
   const { clients, subscriptionTypes } = state.config;
+  const publishedIds = new Set(live.config.clients.map(({ id }) => id));
   const selection = useSubscriptionType(subscriptionTypes);
   const { typeId, type, path } = selection;
   const input = query.trim().toLocaleLowerCase("ru");
@@ -122,7 +123,7 @@ export function ClientsPage() {
                         <Text fw={650} size="sm" className="break-anywhere">
                           {client.comment || client.id}
                         </Text>
-                        {!live.links[client.id] && (
+                        {!publishedIds.has(client.id) && (
                           <Badge size="xs" variant="light">
                             Черновик
                           </Badge>

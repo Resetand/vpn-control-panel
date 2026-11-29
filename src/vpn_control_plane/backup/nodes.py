@@ -1,28 +1,11 @@
 from __future__ import annotations
 
-import tarfile
 from collections.abc import Callable, Sequence
-from io import BytesIO
 
 from vpn_control_plane.data.models import NodeRecord
 from vpn_control_plane.xui import XuiNodeClient
 
 NodeBackupFile = tuple[str, bytes]
-
-
-async def build_node_backup_archive(
-    nodes: Sequence[NodeRecord],
-    *,
-    node_client_factory: Callable[[NodeRecord], XuiNodeClient] | None = None,
-) -> bytes:
-    files = await collect_node_backup_files(nodes, node_client_factory=node_client_factory)
-    buffer = BytesIO()
-
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for name, content in files:
-            _add_bytes(archive, name, content)
-
-    return buffer.getvalue()
 
 
 async def collect_node_backup_files(
@@ -54,12 +37,6 @@ async def collect_node_backup_files(
     if errors:
         files.append(("node-backup-errors.txt", ("\n".join(errors) + "\n").encode("utf-8")))
     return files
-
-
-def _add_bytes(archive: tarfile.TarFile, name: str, content: bytes) -> None:
-    info = tarfile.TarInfo(name=name)
-    info.size = len(content)
-    archive.addfile(info, BytesIO(content))
 
 
 def _backup_filename_part(value: str) -> str:

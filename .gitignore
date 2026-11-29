@@ -1,11 +1,5 @@
 /tmp
-data.json
 /data/
-/local/data/
-.*.history/
-.*.versions/
-external_subscriptions.resolved.json
-external_subscriptions.local.resolved.json
 /.claude
 
 # Python
@@ -27,6 +21,7 @@ venv/
 *.log
 backups/
 /backup-include/
+/admin-sessions.sqlite3*
 *.tar
 *.tar.gz
 *.zip
@@ -34,9 +29,6 @@ backups/
 # Ignore openspec design and task files
 /openspec
 
-# Local stack secrets and generated files
-.env.local
-data.local.json
+# Frontend
 /frontend/node_modules/
 /frontend/dist/
-/admin-sessions.sqlite3*

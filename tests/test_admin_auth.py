@@ -28,7 +28,6 @@ def _settings(tmp_path: Path, password_hash: str | None = PASSWORD_HASH) -> Sett
         {
             "VPN_DATA_FILE": tmp_path / "data.json",
             "VPN_ADMIN_PASSWORD_HASH": password_hash,
-            "VPN_TELEGRAM_BOT_TOKEN": "bot-token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )

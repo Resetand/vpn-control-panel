@@ -83,7 +83,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    data_file: Path = Field(default=Path("data/latest.json"), validation_alias="VPN_DATA_FILE")
+    data_file: Path = Field(default=Path("data/control-plane.db"), validation_alias="VPN_DATA_FILE")
+    storage_key: SecretStr | None = Field(default=None, validation_alias="VPN_STORAGE_KEY")
     admin_path: str = Field(default="/admin", validation_alias="VPN_ADMIN_PATH")
     admin_password_hash: SecretStr | None = Field(default=None, validation_alias="VPN_ADMIN_PASSWORD_HASH")
     admin_sessions_file: Path = Field(
@@ -101,8 +102,6 @@ class Settings(BaseSettings):
         default=443,
         validation_alias="VPN_SUBSCRIPTION_PORT",
     )
-    subscription_cert_path: Path = Field(default=Path("./certs"), validation_alias="VPN_SUBSCRIPTION_CERT_PATH")
-    telegram_bot_token: SecretStr = Field(validation_alias="VPN_TELEGRAM_BOT_TOKEN")
     # Credentials live in the URL, so keep it out of reprs and logs.
     telegram_proxy_url: SecretStr | None = Field(default=None, validation_alias="VPN_TELEGRAM_PROXY_URL")
     telegram_allowed_user_ids: Annotated[set[str] | None, NoDecode] = Field(
@@ -110,9 +109,10 @@ class Settings(BaseSettings):
         validation_alias="VPN_TELEGRAM_ALLOWED_USER_IDS",
     )
     telegram_allowed_chat_id: int | None = Field(default=None, validation_alias="VPN_TELEGRAM_ALLOWED_CHAT_ID")
-    admin_telegram_ids: Annotated[set[str], NoDecode] = Field(validation_alias="VPN_TELEGRAM_ADMIN_IDS")
+    admin_telegram_ids: Annotated[set[str], NoDecode] = Field(
+        default_factory=set, validation_alias="VPN_TELEGRAM_ADMIN_IDS"
+    )
     default_vless_flow: str = Field(default="xtls-rprx-vision", validation_alias="VPN_DEFAULT_VLESS_FLOW")
-    backup_http_token: SecretStr | None = Field(default=None, validation_alias="BACKUP_HTTP_TOKEN")
     backup_secrets_ssh_key: str | None = Field(default=None, validation_alias="BACKUP_SECRETS_SSH_KEY")
     backup_secrets_env_file: Path = Field(default=Path(".env"), validation_alias="BACKUP_SECRETS_ENV_FILE")
     # Files other services leave for the full backup; added to the archive as is.
@@ -121,10 +121,6 @@ class Settings(BaseSettings):
     report_telegram_schedule: str = Field(default="0 3 * * *", validation_alias="REPORT_TELEGRAM_SCHEDULE")
     geofiles_update_enabled: bool = Field(default=False, validation_alias="GEOFILES_UPDATE_ENABLED")
     geofiles_update_schedule: str = Field(default="0 3 * * *", validation_alias="GEOFILES_UPDATE_SCHEDULE")
-    external_subscriptions_resolved_file: str = Field(
-        default="external_subscriptions.resolved.json",
-        validation_alias="VPN_EXTERNAL_SUBSCRIPTIONS_RESOLVED",
-    )
 
     @field_validator("backup_secrets_ssh_key")
     @classmethod
@@ -218,11 +214,6 @@ class Settings(BaseSettings):
         if path.split("/")[0] in {"health", "backup", "catalog", "docs", "redoc", "openapi"}:
             raise ValueError("VPN_ADMIN_PATH overlaps an application route")
         return f"/{path}"
-
-    @property
-    def external_subscriptions_resolved_path(self) -> Path:
-        path = Path(self.external_subscriptions_resolved_file)
-        return path if path.is_absolute() else self.data_file.parent / path
 
     @property
     def admin_sessions_path(self) -> Path:

@@ -2,15 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
-import hmac
 import json
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib.resources import files
 from io import BytesIO
-from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
@@ -19,7 +16,6 @@ from fastapi import Response
 
 from vpn_control_plane.data import (
     ClientRecord,
-    ControlPlaneState,
     ControlPlaneStore,
     ExternalCatalogInbound,
     NodeCatalogInbound,
@@ -30,7 +26,9 @@ from vpn_control_plane.data import (
     effective_inbound_tags,
     subscription_metadata,
 )
+from vpn_control_plane.data.models import SubscriptionConfiguration
 from vpn_control_plane.data.subscription_types import ABROAD_SUBSCRIPTION_TYPE, DEFAULT_SUBSCRIPTION_TYPE
+from vpn_control_plane.data.tokens import public_subscription_token as build_public_subscription_token
 from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, resolve_reference
 from vpn_control_plane.provisioning import client_email
 from vpn_control_plane.xui import XuiNodeClient
@@ -97,45 +95,21 @@ def build_public_subscription_url(public_base_url: str, sub_id: str) -> str:
     return f"{normalize_subscription_base_url(public_base_url)}/{quote(sub_id.strip('/'), safe='')}"
 
 
-def build_public_subscription_token(sub_id: str, salt: str | None) -> str:
-    sub_id = sub_id.strip().strip("/")
-    if not salt:
-        return sub_id
-    digest = hmac.new(salt.encode("utf-8"), sub_id.encode("utf-8"), hashlib.sha256).digest()
-    return _base62_encode(int.from_bytes(digest, byteorder="big"))
-
-
-def _base62_encode(value: int) -> str:
-    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-    if value == 0:
-        return alphabet[0]
-    encoded = ""
-    base = len(alphabet)
-    while value:
-        value, remainder = divmod(value, base)
-        encoded = f"{alphabet[remainder]}{encoded}"
-    return encoded
-
-
 class SubscriptionService:
     def __init__(
         self,
         store: ControlPlaneStore,
         *,
         public_base_url: str,
-        token_salt: str | None = None,
         node_client_factory: Callable[[NodeRecord], XuiNodeClient] | None = None,
-        resolved_inbounds_path: Path | str | None = None,
         node_fetch_timeout_seconds: float = 4.0,
     ) -> None:
         self._store = store
         self._public_base_url = normalize_subscription_base_url(public_base_url)
-        self._token_salt = token_salt or None
+        self._token_salt = store.token_salt
         self._node_client_factory = node_client_factory or XuiNodeClient
         self._node_fetch_timeout_seconds = node_fetch_timeout_seconds
-        self._resolved_inbounds_store = (
-            ResolvedInboundsStore(resolved_inbounds_path) if resolved_inbounds_path is not None else None
-        )
+        self._resolved_inbounds_store = ResolvedInboundsStore(store)
 
     def public_token_for_client(self, client: ClientRecord) -> str:
         return build_public_subscription_token(client.effective_sub_id, self._token_salt)
@@ -153,25 +127,19 @@ class SubscriptionService:
         return secrets.compare_digest(token.strip().strip("/"), self.public_token_for_client(client))
 
     async def build(self, requested_sub_id: str, *, type_id: str = DEFAULT_SUBSCRIPTION_TYPE) -> BuiltSubscription:
-        requested_sub_id = requested_sub_id.strip().strip("/")
-        state = await asyncio.to_thread(self._store.load_state)
-        client = self._find_client(state.clients, requested_sub_id)
-        if client is None:
+        selection = await asyncio.to_thread(self._store.subscription, requested_sub_id, type_id)
+        if selection is None:
             raise UnknownSubscriptionClientError("unknown subscription client")
-
+        state, client = selection
         return await self.build_for_client(state, client, type_id=type_id)
 
     async def build_for_client(
-        self, state: ControlPlaneState, client: ClientRecord, *, type_id: str = DEFAULT_SUBSCRIPTION_TYPE
+        self, state: SubscriptionConfiguration, client: ClientRecord, *, type_id: str = DEFAULT_SUBSCRIPTION_TYPE
     ) -> BuiltSubscription:
         if type_id not in state.subscription_types:
             raise UnknownSubscriptionTypeError("unknown subscription type")
         catalog = build_inbound_catalog(state)
-        resolved_inbounds = (
-            await asyncio.to_thread(self._resolved_inbounds_store.load, state.external_subscriptions)
-            if self._resolved_inbounds_store is not None
-            else {}
-        )
+        resolved_inbounds = await asyncio.to_thread(self._resolved_inbounds_store.load, state.external_subscriptions)
         requested_tags = effective_inbound_tags(state, client, type_id)
         requested_nodes: dict[int, tuple[NodeRecord, list[NodeInboundRecord]]] = {}
         for tag in requested_tags:
@@ -312,19 +280,6 @@ class SubscriptionService:
                 await close()
         except Exception:  # noqa: BLE001 - cleanup must not break a ready subscription.
             pass
-
-    def _find_client(self, clients: Sequence[ClientRecord], requested_sub_id: str) -> ClientRecord | None:
-        for client in clients:
-            if client.effective_sub_id == requested_sub_id:
-                return client
-        for client in clients:
-            if requested_sub_id in client.legacy_subscription_ids:
-                return client
-        if self._token_salt:
-            for client in clients:
-                if secrets.compare_digest(requested_sub_id, self.public_token_for_client(client)):
-                    return client
-        return None
 
 
 def _links_by_remark(links: list[str]) -> dict[str, str]:

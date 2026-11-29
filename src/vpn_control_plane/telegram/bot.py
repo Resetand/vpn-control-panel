@@ -67,15 +67,12 @@ class TelegramBotServices:
 
 
 def create_services(settings: Settings, store: ControlPlaneStore) -> TelegramBotServices:
-    token_salt = settings.subscription_token_salt.get_secret_value() if settings.subscription_token_salt else None
     return TelegramBotServices(
         settings=settings,
         provisioning=ProvisioningService(store, default_vless_flow=settings.default_vless_flow),
         subscription=SubscriptionService(
             store,
             public_base_url=settings.public_subscription_base_url,
-            token_salt=token_salt,
-            resolved_inbounds_path=settings.external_subscriptions_resolved_path,
         ),
         store=store,
     )
@@ -102,8 +99,7 @@ def is_plain_text_message(message: Message) -> bool:
     return bool(message.text and not message.text.startswith("/"))
 
 
-def create_bot(settings: Settings) -> Bot:
-    token = settings.telegram_bot_token.get_secret_value()
+def create_bot(settings: Settings, token: str) -> Bot:
     if settings.telegram_proxy_url is None:
         return Bot(token=token)
     # aiohttp ignores HTTPS_PROXY by default, so the proxy has to be wired into the session.
@@ -111,7 +107,11 @@ def create_bot(settings: Settings) -> Bot:
 
 
 async def run_telegram_bot(settings: Settings, store: ControlPlaneStore) -> None:
-    bot = create_bot(settings)
+    token = await asyncio.to_thread(store.telegram_token)
+    if token is None:
+        logger.info("Telegram polling is disabled: no bot token configured")
+        return
+    bot = create_bot(settings, token)
     dispatcher = create_dispatcher(create_services(settings, store))
     try:
         await configure_bot_commands(bot, settings)
@@ -200,10 +200,7 @@ async def _provision_telegram_user(
         return None
 
     await message.answer("Настраиваю VPN-доступ, подождите...")
-    if (
-        required_type is not None
-        and required_type not in (await asyncio.to_thread(services.store.load_state)).subscription_types
-    ):
+    if required_type is not None and not await asyncio.to_thread(services.store.has_subscription_type, required_type):
         await message.answer("Этот тип подписки сейчас недоступен.")
         return None
     try:
@@ -318,13 +315,7 @@ async def handle_backup(message: Message, services: TelegramBotServices, bot: Bo
         return
 
     try:
-        backup = await build_full_backup(
-            services.store.data_file,
-            ssh_public_key=services.settings.backup_secrets_ssh_key,
-            env_file=services.settings.backup_secrets_env_file,
-            external_subscriptions_file=services.settings.external_subscriptions_resolved_path,
-            include_dir=services.settings.backup_include_dir,
-        )
+        backup = await build_full_backup(services.settings, services.store)
     except SecretsBackupError as exc:
         logger.exception("Backup failed")
         await message.answer(f"Бекап не собран: {exc}")

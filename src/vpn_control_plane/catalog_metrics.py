@@ -3,17 +3,14 @@ instead of inferring it from addresses or marks in names."""
 
 from __future__ import annotations
 
-from vpn_control_plane.data import (
-    ControlPlaneState,
-    ExternalCatalogInbound,
-    build_inbound_catalog,
-    parse_external_subscription_ref,
-)
+from collections.abc import Iterable
+
+from vpn_control_plane.data.relational import InboundInfo
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 
-def render_inbound_info(state: ControlPlaneState) -> str:
+def render_inbound_info(inbounds: Iterable[InboundInfo]) -> str:
     """One `vpn_inbound_info` series per inbound. `name` is the label the probe client receives,
     so monitoring joins its measurements on it; `node` is set for own nodes, `provider` (the
     external subscription name) for inbounds taken from a provider."""
@@ -21,18 +18,12 @@ def render_inbound_info(state: ControlPlaneState) -> str:
         "# HELP vpn_inbound_info Inbounds declared in the control plane; value is always 1.",
         "# TYPE vpn_inbound_info gauge",
     ]
-    for tag, entry in build_inbound_catalog(state).items():
-        if isinstance(entry, ExternalCatalogInbound):
-            ref = parse_external_subscription_ref(entry.inbound.uri)
-            node, provider = "", ref.name if ref else ""
-        else:
-            node, provider = entry.node.host, ""
-        inbound = entry.inbound
+    for inbound in inbounds:
         labels = {
-            "tag": tag,
+            "tag": inbound.tag,
             "name": inbound.label,
-            "node": node,
-            "provider": provider,
+            "node": inbound.node_host or "",
+            "provider": inbound.feed_name or "",
             "critical": _bool(inbound.critical),
             "outage": _bool(inbound.outage),
         }

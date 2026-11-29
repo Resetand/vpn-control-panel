@@ -26,13 +26,12 @@ logger = logging.getLogger(__name__)
 
 
 def create_app(settings: Settings | None = None, *, start_telegram: bool = True) -> App:
-    settings = settings or Settings()  # type: ignore[call-arg]
-    store = ControlPlaneStore(settings.data_file)
+    settings = settings or Settings()
+    store = ControlPlaneStore.from_settings(settings)
     store.verify_ready()
-    store.load_state()
     logger.info("Application configuration and state loaded")
 
-    feeds = ExternalSubscriptionService(settings, store)
+    feeds = ExternalSubscriptionService(store)
 
     @asynccontextmanager
     async def lifespan(_app: App) -> AsyncIterator[None]:

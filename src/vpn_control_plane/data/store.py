@@ -1,43 +1,49 @@
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import hmac
 import json
-import logging
-from collections.abc import Callable
+import os
+import secrets
+import sqlite3
+import tempfile
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Literal
+from uuid import NAMESPACE_URL, uuid5
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import ValidationError
 
-from vpn_control_plane.data.configuration import RawConfiguration, resolve_env_templates, same_configuration
-from vpn_control_plane.data.files import RevisionFiles, encode_json, write_atomic
+from vpn_control_plane.data import relational
+from vpn_control_plane.data.configuration import RawConfiguration, same_configuration
 from vpn_control_plane.data.models import (
+    AdminConfiguration,
     ClientRecord,
     ControlPlaneState,
+    ExternalSubscriptionRecord,
     NodeRecord,
-    SubscriptionMetadata,
-    subscription_metadata,
+    SubscriptionConfiguration,
 )
 from vpn_control_plane.data.revisions import (
-    ConfigurationRevision as ConfigurationRevision,
-)
-from vpn_control_plane.data.revisions import (
-    ConfigurationSnapshot as ConfigurationSnapshot,
-)
-from vpn_control_plane.data.revisions import (
+    ConfigurationRevision,
+    ConfigurationSnapshot,
     RecordKind,
-    RevisionIndex,
+    revision_records,
 )
-from vpn_control_plane.data.subscription_types import (
-    DEFAULT_SUBSCRIPTION_TYPE,
-    normalize_subscription_metadata_patch,
-    normalize_subscription_types,
-)
+from vpn_control_plane.data.secrets import Cipher
+from vpn_control_plane.data.subscription_types import DEFAULT_SUBSCRIPTION_TYPE
 
-T = TypeVar("T")
-STATE_ADAPTER = TypeAdapter(ControlPlaneState)
-CLIENTS_ADAPTER = TypeAdapter(list[ClientRecord])
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from vpn_control_plane.config import Settings
+
+SCHEMA_VERSION = 1
+SNAPSHOT_FORMAT = 1
+PANEL_LOCK_TIMEOUT = 30.0
+IMPORT_NAMESPACE = uuid5(NAMESPACE_URL, "vpn-control-plane/import/v1")
+EMPTY_CONFIGURATION: RawConfiguration = {"subscriptionTypes": {"default": {"label": "Основная", "inboundTags": []}}}
 
 
 class StateValidationError(ValueError):
@@ -46,339 +52,583 @@ class StateValidationError(ValueError):
         super().__init__(f"{file_path}: {message}")
 
 
+class PanelWriteTimeout(TimeoutError):
+    pass
+
+
 class RevisionConflictError(ValueError):
     def __init__(self, current_revision: int) -> None:
         self.current_revision = current_revision
         super().__init__(f"configuration changed to revision {current_revision}")
 
 
+def _available_panel_id(clients: list[ClientRecord], *, preferred: str | None = None) -> str:
+    assigned_ids = {client.id for client in clients}
+    candidate = preferred or secrets.token_hex(4)
+    while candidate in assigned_ids:
+        candidate = secrets.token_hex(4)
+    return candidate
+
+
+def _raw(state: ControlPlaneState) -> RawConfiguration:
+    return state.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+def _revision(row: sqlite3.Row) -> ConfigurationRevision:
+    return ConfigurationRevision(
+        row["id"], datetime.fromisoformat(row["created_at"]), row["actor"], row["description"], row["restored_from"]
+    )
+
+
+def _head(db: sqlite3.Connection) -> int:
+    return int(db.execute("SELECT COALESCE(MAX(id), 0) FROM config_revision").fetchone()[0])
+
+
 class ControlPlaneStore:
-    def __init__(self, data_file: Path | str) -> None:
-        self._data_file = Path(data_file)
-        # An explicitly named configuration keeps its own namespace if several share a parent.
-        directory = (
-            self._data_file.parent
-            if self._data_file.name == "latest.json"
-            else self._data_file.with_name(f".{self._data_file.name}.versions")
-        )
-        self._files = RevisionFiles(directory, self._data_file)
-        self._index = RevisionIndex(self._files.history / "index.sqlite3")
+    def __init__(self, data_file: Path | str, *, key: str | None = None, token_salt: str | None = None) -> None:
+        self.data_file = Path(data_file)
+        key = key or os.environ.get("VPN_STORAGE_KEY")
+        if not key:
+            raise StateValidationError(self.data_file, "VPN_STORAGE_KEY is required")
+        self.cipher = Cipher(key)
+        self._initial_salt = token_salt if token_salt is not None else os.environ.get("VPN_SUBSCRIPTION_TOKEN_SALT")
 
-    @property
-    def data_file(self) -> Path:
-        return self._data_file
+    @classmethod
+    def from_settings(cls, settings: Settings, *, path: Path | None = None) -> ControlPlaneStore:
+        key = settings.storage_key.get_secret_value() if settings.storage_key else None
+        salt = settings.subscription_token_salt.get_secret_value() if settings.subscription_token_salt else None
+        return cls(path or settings.data_file, key=key, token_salt=salt)
 
-    def read_application(self, revision_id: int) -> RawConfiguration | None:
-        path = self._files.history / f"apply-{revision_id}"
+    @contextmanager
+    def _transaction(self, *, write: bool, initialize: bool = False) -> Iterator[sqlite3.Connection]:
+        if initialize:
+            self.data_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                fd = os.open(self.data_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(fd)
+        mode = "rw" if write else "ro"
+        uri = self.data_file.absolute().as_uri() + f"?mode={mode}"
         try:
-            report = _parse_json_object(path.read_bytes(), path)
-            if report.get("status") in ("complete", "partial", "unverified") and isinstance(
-                report.get("results"), list
-            ):
-                return report
-            raise ValueError("invalid application result")
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError):
-            logger.warning("Could not read application result for revision %d", revision_id)
-        return {"status": "unverified", "results": []}
+            with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=15)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                try:
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if initialize and version == 0 and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                        self._create_schema(db)
+                    elif version != SCHEMA_VERSION:
+                        raise StateValidationError(self.data_file, f"unsupported SQLite schema version {version}")
+                    check = db.execute("SELECT key_fingerprint FROM service_settings WHERE id=1").fetchone()
+                    if check is None or not hmac.compare_digest(
+                        check[0], self.cipher.fingerprint("storage-key-check/v1")
+                    ):
+                        raise StateValidationError(self.data_file, "storage key does not match the database")
+                    yield db
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+        except sqlite3.IntegrityError as exc:
+            raise StateValidationError(self.data_file, f"configuration constraint failed: {exc}") from None
+        except sqlite3.DatabaseError as exc:
+            raise StateValidationError(self.data_file, str(exc)) from None
 
-    def write_application(self, revision_id: int, report: RawConfiguration) -> None:
-        with self._files.locked():
-            write_atomic(self._files.history / f"apply-{revision_id}", encode_json(report))
+    def _create_schema(self, db: sqlite3.Connection) -> None:
+        relational.create_schema(db)
+        module = Path(__file__).parent
+        relational.execute_schema(db, module / "journal.sql")
+        relational.execute_schema(db, module.parent / "external_subscriptions" / "cache_schema.sql")
+        db.execute(
+            "INSERT INTO service_settings(id,key_fingerprint,public_token_salt) VALUES(1,?,?)",
+            (
+                self.cipher.fingerprint("storage-key-check/v1"),
+                self.cipher.encrypt(self._initial_salt) if self._initial_salt else None,
+            ),
+        )
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    @contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        with self._transaction(write=write) as db:
+            yield db
+
+    def initialize(self) -> None:
+        with self._transaction(write=True, initialize=True) as db:
+            if not _head(db):
+                self._publish(
+                    db,
+                    self.validate_raw(EMPTY_CONFIGURATION),
+                    ConfigurationRevision(1, datetime.now(UTC), "Система", "Исходная конфигурация"),
+                )
 
     def verify_ready(self) -> None:
-        if not self._data_file.parent.exists():
-            raise StateValidationError(self._data_file.parent, "data file parent directory does not exist")
-        if not self._data_file.exists():
-            raise StateValidationError(self._data_file, "required data file is missing")
-        if not self._data_file.is_file():
-            raise StateValidationError(self._data_file, "required data path is not a file")
-        self.snapshot()
+        # SQLite may need to roll back an interrupted writer before the first read.
+        with self.connection(write=True) as db:
+            if not _head(db):
+                raise StateValidationError(self.data_file, "configuration is missing")
 
-    def load_state(self) -> ControlPlaneState:
-        revision = self._head_id()
-        path = self._files.path(revision) if revision is not None else self._data_file
-        return self.validate_raw(_read_json_object(path))
+    def verify_backup(self) -> None:
+        with self.connection() as db:
+            if (
+                db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+                or db.execute("PRAGMA foreign_key_check").fetchone()
+            ):
+                raise StateValidationError(self.data_file, "database integrity check failed")
+            if not _head(db):
+                raise StateValidationError(self.data_file, "empty configuration history")
+            relational.read_state(db, self.cipher)
+            self._token_salt(db)
+            for table, column in (
+                ("service_settings", "telegram_token_ciphertext"),
+                ("subscription_feed_entry", "uri_ciphertext"),
+            ):
+                for (value,) in db.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL"):
+                    self.cipher.decrypt(value)
+            head = _head(db)
+            for (revision,) in db.execute("SELECT id FROM config_revision"):
+                saved_rows = self._snapshot_rows(db, revision)
+                if revision == head and saved_rows != relational.export_rows(db):
+                    raise StateValidationError(self.data_file, "configuration differs from the published revision")
+
+    def online_backup(self, output: Path) -> None:
+        if output.resolve() == self.data_file.resolve():
+            raise ValueError("backup destination must differ from the active database")
+        fd, name = tempfile.mkstemp(dir=output.parent, prefix=".backup-")
+        os.close(fd)
+        try:
+            with self.connection() as db, closing(sqlite3.connect(name)) as destination:
+                db.backup(destination)
+            os.replace(name, output)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def _token_salt(self, db: sqlite3.Connection) -> str | None:
+        encrypted = db.execute("SELECT public_token_salt FROM service_settings").fetchone()[0]
+        return self.cipher.decrypt(encrypted) if encrypted is not None else None
+
+    @property
+    def token_salt(self) -> str | None:
+        with self.connection() as db:
+            return self._token_salt(db)
+
+    def set_service_credentials(self, *, telegram_token: str | None, backup_token: str | None) -> None:
+        with self.connection(write=True) as db:
+            self._set_service_credentials(db, telegram_token=telegram_token, backup_token=backup_token)
+
+    def _set_service_credentials(
+        self, db: sqlite3.Connection, *, telegram_token: str | None, backup_token: str | None
+    ) -> None:
+        db.execute(
+            "UPDATE service_settings SET telegram_token_ciphertext=?, backup_token_fingerprint=?",
+            (
+                self.cipher.encrypt(telegram_token) if telegram_token else None,
+                self.cipher.fingerprint("backup-token/" + backup_token) if backup_token else None,
+            ),
+        )
+
+    def telegram_token(self) -> str | None:
+        with self.connection() as db:
+            encrypted = db.execute("SELECT telegram_token_ciphertext FROM service_settings").fetchone()[0]
+            return self.cipher.decrypt(encrypted) if encrypted else None
+
+    def backup_enabled(self) -> bool:
+        with self.connection() as db:
+            return bool(db.execute("SELECT backup_token_fingerprint IS NOT NULL FROM service_settings").fetchone()[0])
+
+    def authorize_backup(self, token: str) -> bool:
+        with self.connection() as db:
+            expected = db.execute("SELECT backup_token_fingerprint FROM service_settings").fetchone()[0]
+            return expected is not None and hmac.compare_digest(
+                expected, self.cipher.fingerprint("backup-token/" + token)
+            )
 
     def validate_raw(self, raw: RawConfiguration) -> ControlPlaneState:
         try:
-            resolved = resolve_env_templates(raw)
-        except ValueError as exc:
-            raise StateValidationError(self._data_file, str(exc)) from exc
-        return self._validate(STATE_ADAPTER, resolved)
+            return ControlPlaneState.model_validate(raw)
+        except ValidationError as exc:
+            problem = exc.errors(include_input=False, include_context=False)[0]
+            where = ".".join(str(part) for part in problem["loc"]) or "configuration"
+            raise StateValidationError(self.data_file, f"{where}: {problem['msg']}") from None
+
+    def load_state(self) -> ControlPlaneState:
+        with self.connection() as db:
+            return relational.read_state(db, self.cipher)
 
     def load_nodes(self) -> list[NodeRecord]:
-        return self.load_state().nodes
+        with self.connection() as db:
+            return relational.read_nodes(db, self.cipher)
 
-    def load_clients(self) -> list[ClientRecord]:
-        return self.load_state().clients
+    def load_feeds(self) -> list[ExternalSubscriptionRecord]:
+        with self.connection() as db:
+            return list(relational.read_feeds(db, self.cipher).values())
+
+    def load_inbounds(self) -> list[relational.InboundInfo]:
+        with self.connection() as db:
+            return relational.read_inbounds(db)
+
+    def subscription(self, token: str, type_id: str) -> tuple[SubscriptionConfiguration, ClientRecord] | None:
+        with self.connection() as db:
+            return relational.read_subscription(db, token, type_id, self.cipher)
+
+    def client_subscription(
+        self, client_id: str, type_id: str
+    ) -> tuple[SubscriptionConfiguration, ClientRecord] | None:
+        with self.connection() as db:
+            return relational.read_subscription_for_client(db, client_id, type_id, self.cipher)
+
+    def has_subscription_type(self, code: str) -> bool:
+        with self.connection() as db:
+            return db.execute("SELECT 1 FROM subscription WHERE code=?", (code,)).fetchone() is not None
+
+    def client_targets(self, client_id: str) -> tuple[ClientRecord, list[tuple[NodeRecord, list[int]]]] | None:
+        with self.connection() as db:
+            return relational.read_client_targets(db, client_id, self.cipher)
+
+    def admin_configuration(
+        self, screen: relational.AdminScreen, *, client_id: str | None = None, tag: str | None = None
+    ) -> tuple[ConfigurationRevision, AdminConfiguration]:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT id, created_at, actor, description, restored_from FROM config_revision ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                raise StateValidationError(self.data_file, "configuration is missing")
+            state = relational.read_admin_configuration(db, self.cipher, screen, client_id=client_id, tag=tag)
+            return _revision(row), state
 
     def snapshot(self) -> ConfigurationSnapshot:
-        with self._files.locked():
-            return self._current_snapshot()
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT id,created_at,actor,description,restored_from FROM config_revision ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                raise StateValidationError(self.data_file, "configuration is missing")
+            return ConfigurationSnapshot(_raw(relational.read_state(db, self.cipher)), _revision(row))
+
+    def _snapshot_rows(self, db: sqlite3.Connection, revision_id: int) -> relational.SnapshotRows:
+        row = db.execute(
+            "SELECT snapshot_format,snapshot_ciphertext FROM config_revision WHERE id=?", (revision_id,)
+        ).fetchone()
+        if row is None or row[0] != SNAPSHOT_FORMAT:
+            raise StateValidationError(self.data_file, f"unknown revision or snapshot format: {revision_id}")
+        rows: relational.SnapshotRows = json.loads(self.cipher.decrypt(row[1]))
+        return rows
+
+    def _same_identities(self, db: sqlite3.Connection, first: int, second: int) -> bool:
+        if first == second:
+            return True
+        return relational.snapshot_identities(self._snapshot_rows(db, first)) == relational.snapshot_identities(
+            self._snapshot_rows(db, second)
+        )
+
+    def same_revision_identities(self, first: int, second: int) -> bool:
+        with self.connection() as db:
+            return self._same_identities(db, first, second)
+
+    def read_revision(self, revision_id: int) -> ConfigurationSnapshot | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT id,created_at,actor,description,restored_from FROM config_revision WHERE id=?", (revision_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            rows = self._snapshot_rows(db, revision_id)
+        with closing(sqlite3.connect(":memory:")) as history:
+            history.row_factory = sqlite3.Row
+            history.execute("PRAGMA foreign_keys=ON")
+            relational.create_schema(history)
+            relational.import_rows(history, rows)
+            return ConfigurationSnapshot(_raw(relational.read_state(history, self.cipher)), _revision(row))
 
     def list_revisions(
         self, *, before: int | None = None, limit: int | None = None, record: tuple[RecordKind, str] | None = None
     ) -> list[ConfigurationRevision]:
-        head = self.snapshot()
-        return self._index.list_revisions(head, self._read_revision, before=before, limit=limit, record=record)
-
-    def read_revision(self, revision_id: int) -> ConfigurationSnapshot | None:
-        head = self.snapshot()
-        if revision_id == head.revision.id:
-            return head
-        if 0 < revision_id < head.revision.id and self._files.path(revision_id).is_file():
-            return self._read_revision(revision_id)
-        return None
-
-    def backup_snapshot(self) -> tuple[bytes, dict[str, bytes], list[NodeRecord]]:
-        head = self.snapshot()
-        data = _read_file(self._files.path(head.revision.id))
-        # The portable archive format predates the on-disk layout.
-        history = {}
-        for revision_id in range(1, head.revision.id + 1):
-            raw = head.raw if revision_id == head.revision.id else _read_json_object(self._files.path(revision_id))
-            metadata = _read_json_object(self._files.metadata_path(revision_id))
-            history[f"{revision_id}.json"] = encode_json({**metadata, "raw": raw})
-        return data, history, self.validate_raw(head.raw).nodes
-
-    def commit(
-        self, raw: RawConfiguration, *, expected_revision: int, actor: str, description: str
-    ) -> ConfigurationRevision:
-        with self._files.locked():
-            current = self._current_snapshot()
-            if current.revision.id != expected_revision:
-                raise RevisionConflictError(current.revision.id)
-            return self._commit(raw, current, actor=actor, description=description)
-
-    def restore(self, raw: RawConfiguration) -> ConfigurationRevision:
-        self._data_file.parent.mkdir(parents=True, exist_ok=True)
-        with self._files.locked():
-            self.validate_raw(raw)
-            try:
-                current = self._current_snapshot()
-            except StateValidationError as exc:
-                if exc.file_path != self._data_file or not isinstance(exc.__cause__, (FileNotFoundError, ValueError)):
-                    raise
-                # A restore can also replace a missing or malformed file after a disaster.
-                revision_id = self._last_revision_id() + 1
-            else:
-                if _same_snapshot(raw, current.raw):
-                    return current.revision
-                revision_id = current.revision.id + 1
-            revision = ConfigurationRevision(
-                revision_id, datetime.now(UTC), "Резервная копия", "Конфигурация восстановлена"
-            )
-            self._publish(ConfigurationSnapshot(raw, revision))
-            return revision
-
-    def save_clients(self, clients: list[ClientRecord]) -> None:
-        clients = self._validate(CLIENTS_ADAPTER, clients)
-
-        def edit(raw: RawConfiguration, state: ControlPlaneState) -> None:
-            if clients == state.clients:
-                return
-            current = {
-                client.id: (item, client) for item, client in zip(raw.get("clients", []), state.clients, strict=True)
-            }
-            raw["clients"] = [
-                _merge_model(*current[client.id], client) if client.id in current else _dump_model(client)
-                for client in clients
+        sql = "SELECT id, created_at, actor, description, restored_from FROM config_revision WHERE id < ?"
+        args: list[object] = [before if before is not None else 2**63 - 1]
+        if record is not None:
+            sql += " AND id IN (SELECT revision_id FROM config_revision_change WHERE kind=? AND identity=?)"
+            args.extend((record[0], self.cipher.fingerprint(record[1].strip())))
+        with self.connection() as db:
+            return [
+                _revision(row)
+                for row in db.execute(sql + " ORDER BY id DESC LIMIT ?", [*args, limit if limit is not None else -1])
             ]
 
-        self._mutate(edit, actor="Система", description="Клиенты обновлены")
+    def _publish(
+        self,
+        db: sqlite3.Connection,
+        state: ControlPlaneState,
+        revision: ConfigurationRevision,
+        *,
+        previous: ControlPlaneState | None = None,
+        restored_from: int | None = None,
+        renames: relational.Renames | None = None,
+        importing: bool = False,
+        apply: bool = False,
+    ) -> None:
+        if restored_from is not None:
+            relational.import_rows(db, self._snapshot_rows(db, restored_from))
+        relational.write_state(
+            db,
+            state,
+            self.cipher,
+            self._token_salt(db),
+            renames=renames,
+            identity_namespace=uuid5(IMPORT_NAMESPACE, str(revision.id)) if importing else None,
+        )
+        rows = relational.export_rows(db)
+        blob = self.cipher.encrypt(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+        db.execute(
+            "INSERT INTO config_revision VALUES(?,?,?,?,?,?,?)",
+            (
+                revision.id,
+                revision.created_at.isoformat(),
+                revision.actor,
+                revision.description,
+                SNAPSHOT_FORMAT,
+                blob,
+                restored_from,
+            ),
+        )
+        old = revision_records(previous) if previous else {}
+        new = revision_records(state)
+        db.executemany(
+            "INSERT INTO config_revision_change VALUES(?,?,?)",
+            (
+                (kind, self.cipher.fingerprint(identity), revision.id)
+                for kind, identity in old.keys() | new.keys()
+                if old.get((kind, identity)) != new.get((kind, identity))
+            ),
+        )
+        if apply:
+            self._begin_attempt(db, revision.id)
+
+    def import_revision(
+        self,
+        raw: RawConfiguration,
+        revision: ConfigurationRevision,
+        application: RawConfiguration | None = None,
+        *,
+        renames: relational.Renames | None = None,
+    ) -> None:
+        state = self.validate_raw(raw)
+        with self._transaction(write=True, initialize=True) as db:
+            head = _head(db)
+            if revision.id != head + 1:
+                raise StateValidationError(self.data_file, "imported revisions must be contiguous")
+            self._publish(
+                db,
+                state,
+                revision,
+                previous=relational.read_state(db, self.cipher) if head else None,
+                importing=True,
+                renames=renames,
+            )
+            if application is not None:
+                self._finish_attempt(db, self._begin_attempt(db, revision.id), application)
+
+    def _commit(
+        self,
+        db: sqlite3.Connection,
+        state: ControlPlaneState,
+        *,
+        actor: str,
+        description: str,
+        restored_from: int | None = None,
+        renames: relational.Renames | None = None,
+        apply: bool = False,
+    ) -> ConfigurationRevision:
+        head = _head(db)
+        current = relational.read_state(db, self.cipher)
+        preserved_ids = not renames or not any(renames.values())
+        if preserved_ids and restored_from is not None:
+            preserved_ids = self._same_identities(db, head, restored_from)
+        if preserved_ids and same_configuration(_raw(current), _raw(state)):
+            return _revision(
+                db.execute(
+                    "SELECT id,created_at,actor,description,restored_from FROM config_revision WHERE id=?", (head,)
+                ).fetchone()
+            )
+        result = ConfigurationRevision(head + 1, datetime.now(UTC), actor, description, restored_from)
+        self._publish(db, state, result, previous=current, restored_from=restored_from, renames=renames, apply=apply)
+        return result
+
+    def commit(
+        self,
+        raw: RawConfiguration,
+        *,
+        expected_revision: int,
+        actor: str,
+        description: str,
+        apply: bool = False,
+        restored_from: int | None = None,
+        renames: relational.Renames | None = None,
+    ) -> ConfigurationRevision:
+        state = self.validate_raw(raw)
+        with self.connection(write=True) as db:
+            head = _head(db)
+            if head != expected_revision:
+                raise RevisionConflictError(head)
+            return self._commit(
+                db,
+                state,
+                actor=actor,
+                description=description,
+                apply=apply,
+                restored_from=restored_from,
+                renames=renames,
+            )
+
+    def restore(
+        self, raw: RawConfiguration, *, telegram_token: str | None = None, backup_token: str | None = None
+    ) -> ConfigurationRevision:
+        """Publish a restored configuration. Bootstrap service credentials only on a fresh database."""
+        state = self.validate_raw(raw)
+        with self._transaction(write=True, initialize=True) as db:
+            if not _head(db):
+                first = ConfigurationRevision(1, datetime.now(UTC), "Резервная копия", "Конфигурация восстановлена")
+                self._publish(db, state, first)
+                self._set_service_credentials(db, telegram_token=telegram_token, backup_token=backup_token)
+                return first
+            return self._commit(db, state, actor="Резервная копия", description="Конфигурация восстановлена")
 
     def update_subscription(
         self, field: Literal["announce", "routing"], value: str | None, *, actor: str, description: str
     ) -> None:
-        def edit(raw: RawConfiguration, state: ControlPlaneState) -> None:
-            types = cast(dict[str, RawConfiguration], raw.get("subscriptionTypes", raw.get("subscription_types")))
-            current = subscription_metadata(state, DEFAULT_SUBSCRIPTION_TYPE)
-            patch = normalize_subscription_metadata_patch({field: value})
-            updated = SubscriptionMetadata.model_validate({**current.model_dump(by_alias=True), **patch})
-            types[DEFAULT_SUBSCRIPTION_TYPE] = _merge_model(types[DEFAULT_SUBSCRIPTION_TYPE], current, updated)
+        with self.connection(write=True) as db:
+            state = relational.read_state(db, self.cipher)
+            profile = state.subscription_types[DEFAULT_SUBSCRIPTION_TYPE]
+            setattr(profile, field, value or None)
+            if field == "routing" and not value:
+                profile.routing_enable = None
+            self._commit(db, state, actor=actor, description=description)
 
-        self._mutate(edit, actor=actor, description=description)
+    def create_manual_client(self, new_record: Callable[[str], ClientRecord]) -> ClientRecord:
+        with self.connection(write=True) as db:
+            state = relational.read_state(db, self.cipher)
+            record = new_record(_available_panel_id(state.clients))
+            state.clients.append(record)
+            self._commit(db, state, actor="Telegram", description="Клиент зарегистрирован")
+            return record
 
     def upsert_client(
-        self, client_id: str, update: Callable[[ClientRecord | None], ClientRecord], *, actor: str, description: str
+        self,
+        client_id: str,
+        update: Callable[[ClientRecord | None], ClientRecord],
+        *,
+        actor: str,
+        description: str,
+        telegram_id: str | None = None,
     ) -> ClientRecord:
-        def edit(raw: RawConfiguration, state: ControlPlaneState) -> ClientRecord:
-            clients = cast(list[RawConfiguration], raw.get("clients", []))
-            for index, client in enumerate(state.clients):
-                if client.id == client_id:
-                    updated = update(client)
-                    clients[index] = _merge_model(clients[index], client, updated)
-                    return updated
-            created = update(None)
-            raw["clients"] = [*clients, _dump_model(created)]
-            return created
-
-        return self._mutate(edit, actor=actor, description=description)
-
-    def _mutate(self, edit: Callable[[RawConfiguration, ControlPlaneState], T], *, actor: str, description: str) -> T:
-        with self._files.locked():
-            current = self._current_snapshot()
-            raw = normalize_subscription_types(current.raw)
-            result = edit(raw, self.validate_raw(current.raw))
-            self._commit(raw, current, actor=actor, description=description)
-            return result
-
-    def _commit(
-        self, raw: RawConfiguration, current: ConfigurationSnapshot, *, actor: str, description: str
-    ) -> ConfigurationRevision:
-        if _same_snapshot(raw, current.raw):
-            return current.revision
-        self.validate_raw(raw)
-        revision = ConfigurationRevision(current.revision.id + 1, datetime.now(UTC), actor, description)
-        self._publish(ConfigurationSnapshot(raw, revision))
-        return revision
-
-    def _head_id(self) -> int | None:
-        try:
-            return self._files.current_id()
-        except (OSError, ValueError) as exc:
-            raise StateValidationError(self._data_file, str(exc)) from exc
-
-    def _current_snapshot(self) -> ConfigurationSnapshot:
-        head = self._head_id()
-        if head is not None:
-            # A crash can leave the last complete file one step ahead of the active link.
-            if self._files.path(head + 1).exists():
-                head = self._last_revision_id()
-                result = self._read_revision(head)
-                self._files.activate(head)
-                return result
-            return self._read_revision(head)
-
-        # A regular file is either an installation seed or an external atomic replacement.
-        # Refuse to fork an earlier journal when a caller still uses its former active path.
-        legacy = self._data_file.with_name(f".{self._data_file.name}.history")
-        if legacy.is_dir():
-            raise StateValidationError(
-                self._data_file,
-                "legacy history found; migrate it with python -m vpn_control_plane.data.migrate before starting",
+        with self.connection(write=True) as db:
+            existing = (
+                relational.read_client_for_telegram(db, telegram_id, self.cipher)
+                if telegram_id is not None
+                else relational.read_client(db, client_id, self.cipher)
             )
-        content = _read_file(self._data_file)
-        raw = _parse_json_object(content, self._data_file)
-        previous = self._last_revision_id()
-        if previous:
-            current = self._read_revision(previous)
-            if same_configuration(current.raw, raw):
-                self._files.activate(previous)
-                return current
-        actor, description = (
-            ("Внешнее изменение", "Файл конфигурации изменён вручную")
-            if previous
-            else ("Система", "Исходная конфигурация")
-        )
-        snap = ConfigurationSnapshot(raw, ConfigurationRevision(previous + 1, datetime.now(UTC), actor, description))
-        self._publish(snap, content)
-        return snap
+            updated = update(existing)
+            if updated == existing:
+                return updated
+            state = relational.read_state(db, self.cipher)
+            if existing is None and telegram_id is not None:
+                panel_id = _available_panel_id(state.clients, preferred=updated.id)
+                updated = updated.model_copy(update={"id": panel_id})
+            state.clients = (
+                [updated if c.id == existing.id else c for c in state.clients]
+                if existing
+                else [*state.clients, updated]
+            )
+            self._commit(db, self.validate_raw(_raw(state)), actor=actor, description=description)
+            return updated
 
-    def _publish(self, snapshot: ConfigurationSnapshot, content: bytes | None = None) -> None:
-        revision = snapshot.revision
-        metadata = {
-            "id": revision.id,
-            "created_at": revision.created_at.isoformat(),
-            "actor": revision.actor,
-            "description": revision.description,
-        }
-        # Installing the numbered file seals both its contents and its metadata.
-        path = self._files.path(revision.id)
-        if path.is_symlink() or path.exists():
-            raise StateValidationError(path, "revision already exists")
-        write_atomic(self._files.metadata_path(revision.id), encode_json(metadata))
-        write_atomic(path, content if content is not None else encode_json(snapshot.raw), mode=0o400, replace=False)
-        self._files.activate(revision.id)
+    @staticmethod
+    def _begin_attempt(db: sqlite3.Connection, revision_id: int) -> int:
+        row = db.execute(
+            "INSERT INTO config_apply_attempt(revision_id,started_at,status) VALUES(?,?, 'unverified') RETURNING id",
+            (revision_id, datetime.now(UTC).isoformat()),
+        ).fetchone()
+        return int(row[0])
 
-    def _last_revision_id(self) -> int:
-        # Only needed after an out-of-band replacement or restore without an active link.
-        return max(
-            (
-                int(p.stem)
-                for p in self._files.directory.glob("[0-9]*.json")
-                if p.stem.isascii() and p.stem.isdecimal() and self._files.metadata_path(int(p.stem)).is_file()
-            ),
-            default=0,
+    def begin_application(self, revision_id: int) -> int:
+        with self.connection(write=True) as db:
+            return self._begin_attempt(db, revision_id)
+
+    @staticmethod
+    def _finish_attempt(db: sqlite3.Connection, attempt: int, report: RawConfiguration) -> None:
+        db.execute("UPDATE config_apply_attempt SET status=? WHERE id=?", (report["status"], attempt))
+        db.executemany(
+            "INSERT INTO config_apply_result VALUES(?,?,?)",
+            ((attempt, index, json.dumps(row, ensure_ascii=False)) for index, row in enumerate(report["results"])),
         )
 
-    def _read_revision(self, revision_id: int) -> ConfigurationSnapshot:
-        metadata = _read_json_object(self._files.metadata_path(revision_id))
-        revision = ConfigurationRevision(
-            id=revision_id,
-            created_at=datetime.fromisoformat(metadata["created_at"]),
-            actor=metadata["actor"],
-            description=metadata["description"],
-        )
-        return ConfigurationSnapshot(_read_json_object(self._files.path(revision_id)), revision)
+    def finish_application(self, attempt: int, report: RawConfiguration) -> None:
+        with self.connection(write=True) as db:
+            self._finish_attempt(db, attempt, report)
 
-    def _validate(self, adapter: TypeAdapter[T], data: Any) -> T:
+    def publication_attempt(self, revision_id: int) -> int:
+        with self.connection() as db:
+            row = db.execute("SELECT min(id) FROM config_apply_attempt WHERE revision_id=?", (revision_id,)).fetchone()
+            return int(row[0])
+
+    def read_application(self, revision_id: int) -> RawConfiguration | None:
+        with self.connection() as db:
+            row = db.execute(
+                """
+                SELECT id,status,revision_id FROM config_apply_attempt
+                WHERE revision_id = :revision
+                   OR (revision_id < :revision AND :revision = (SELECT MAX(id) FROM config_revision))
+                ORDER BY revision_id DESC, id DESC LIMIT 1
+                """,
+                {"revision": revision_id},
+            ).fetchone()
+            # Only the active revision inherits a pending retry. History keeps its own receipts.
+            if row is None or (row[2] != revision_id and row[1] == "complete"):
+                return None
+            results = db.execute(
+                "SELECT result_json FROM config_apply_result WHERE attempt_id=? ORDER BY position", (row[0],)
+            )
+            return {"status": row[1], "results": [json.loads(item[0]) for item in results]}
+
+    @asynccontextmanager
+    async def panel_writes(self) -> AsyncIterator[None]:
+        # Bulk apply owns the panel state across its list-and-reconcile pass.
+        async with self._panel_lock("apply"):
+            yield
+
+    @asynccontextmanager
+    async def client_panel_writes(self, email: str) -> AsyncIterator[None]:
+        lock = self.cipher.fingerprint(f"panel-client/v1/{email.casefold()}").hex()
+        async with self._panel_lock("apply", shared=True), self._panel_lock(f"client-{lock}"):
+            yield
+
+    @asynccontextmanager
+    async def node_panel_writes(self, endpoint: str) -> AsyncIterator[None]:
+        # Client mutations rewrite inbound settings and shared client records.
+        lock = self.cipher.fingerprint(f"panel-node/v1/{endpoint}").hex()
+        async with self._panel_lock(f"node-{lock}"):
+            yield
+
+    @asynccontextmanager
+    async def _panel_lock(self, name: str, *, shared: bool = False) -> AsyncIterator[None]:
+        database = self.data_file.resolve()
+        lock = database.with_name(f"{database.name}.{name}.lock")
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         try:
-            return adapter.validate_python(data)
-        except ValidationError as exc:
-            first_error = exc.errors(include_input=False, include_context=False)[0]
-            location = ".".join(str(part) for part in first_error.get("loc", ())) or "<root>"
-            message = first_error.get("msg", "validation failed")
-            raise StateValidationError(self._data_file, f"{location}: {message}") from None
-
-
-def _read_json_object(path: Path) -> RawConfiguration:
-    return _parse_json_object(_read_file(path), path)
-
-
-def _read_file(path: Path) -> bytes:
-    try:
-        return path.read_bytes()
-    except OSError as exc:
-        raise StateValidationError(path, str(exc)) from exc
-
-
-def _parse_json_object(content: bytes, path: Path) -> RawConfiguration:
-    try:
-        raw = json.loads(content.decode("utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("expected a JSON object")
-        return raw
-    except json.JSONDecodeError as exc:
-        raise StateValidationError(path, f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}") from exc
-    except ValueError as exc:
-        raise StateValidationError(path, str(exc)) from exc
-
-
-def _dump_model(model: BaseModel) -> RawConfiguration:
-    return model.model_dump(by_alias=True, mode="json", exclude_none=True)
-
-
-def _same_snapshot(raw: RawConfiguration, previous: RawConfiguration) -> bool:
-    return same_configuration(normalize_subscription_types(raw), normalize_subscription_types(previous))
-
-
-def _merge_model(raw: RawConfiguration, current: BaseModel, updated: BaseModel) -> RawConfiguration:
-    result = raw.copy()
-    for name, value in current:
-        new_value = getattr(updated, name)
-        if new_value == value:
-            continue
-        alias = type(current).model_fields[name].alias or name
-        key = name if name in raw else alias
-        if name == "subscription_inbounds":
-            new_value = _merge_overrides(raw.get(key, {}), value, new_value)
-        if new_value is None:
-            result.pop(key, None)
-        else:
-            result[key] = new_value
-    return result
-
-
-def _merge_overrides(
-    raw: dict[str, list[str]], current: dict[str, list[str]], updated: dict[str, list[str]]
-) -> dict[str, list[str]] | None:
-    if not updated:
-        return None
-    result = {}
-    for type_id, tags in updated.items():
-        stored = dict(zip(current.get(type_id, []), raw.get(type_id, []), strict=True))
-        result[type_id] = [stored.get(tag, tag) for tag in tags]
-    return result
+            try:
+                async with asyncio.timeout(PANEL_LOCK_TIMEOUT):
+                    while True:
+                        try:
+                            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            await asyncio.sleep(0.05)
+            except TimeoutError as exc:
+                raise PanelWriteTimeout("timed out waiting for panel writes") from exc
+            yield
+        finally:
+            os.close(fd)

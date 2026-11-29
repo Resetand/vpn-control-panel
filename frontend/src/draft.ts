@@ -14,7 +14,10 @@ export interface Draft {
   items: Record<string, DraftItem>;
 }
 
-export type DraftPreview = ConfigurationView & Preview;
+export type DraftPreview = ConfigurationView & Preview & {
+  previousNames?: Record<string, string>;
+  previousTypeLabels?: Record<string, string>;
+};
 
 export function changeKey(change: Change): string {
   const data = change.data as
@@ -76,7 +79,7 @@ export function useDraftPreview(draft: Draft | undefined, request: Request) {
         typeof prepareDraft
       >;
       request<DraftPreview>(
-        "/draft/preview",
+        "/draft/preview?scoped=true",
         { revision, changes },
         controller.signal,
       )

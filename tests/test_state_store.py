@@ -1,33 +1,29 @@
 from __future__ import annotations
 
-import json
-import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 from pathlib import Path
-from threading import Barrier, Event
 
 import pytest
 
+from storage import seed_store
 from vpn_control_plane.data import (
     ClientRecord,
     ControlPlaneStore,
     RevisionConflictError,
     StateValidationError,
-    SubscriptionMetadata,
     effective_inbound_tags,
-    normalize_subscription_types,
     provisioned_inbound_tags,
     subscription_metadata,
 )
+from vpn_control_plane.data.configuration import RawConfiguration
+from vpn_control_plane.data.legacy import MigrationError, normalize_legacy_configuration
+
+LEGACY_ENV = {"EU_API_TOKEN": "eu-token"}
 
 
-def write_json(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value), encoding="utf-8")
-
-
-def valid_state() -> dict[str, object]:
+def legacy_configuration() -> RawConfiguration:
     return {
         "nodes": [
             {
@@ -51,7 +47,7 @@ def valid_state() -> dict[str, object]:
         "clients": [
             {
                 "id": "123456789",
-                "comment": "Kirill",
+                "comment": "Client",
                 "subId": "personal-token",
                 "legacySubId": "123456789",
             }
@@ -61,53 +57,25 @@ def valid_state() -> dict[str, object]:
     }
 
 
-def test_loads_valid_state_and_normalizes_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    write_json(tmp_path / "data.json", valid_state())
+def test_store_reads_normalized_legacy_configuration(tmp_path: Path) -> None:
+    raw = normalize_legacy_configuration(legacy_configuration(), LEGACY_ENV)
+    store = seed_store(tmp_path / "state.db", raw)
 
-    state = ControlPlaneStore(tmp_path / "data.json").load_state()
+    state = store.load_state()
 
     assert state.nodes[0].base_path == "/panel/"
     assert state.nodes[0].api_token == "eu-token"
     assert state.nodes[0].xui_fallback_client_email == "node-fallback@example.test"
-    assert state.nodes[0].inbounds[0].xui_inbound_id == 1
     assert state.nodes[0].inbounds[0].xui_fallback_client_email == "inbound-fallback@example.test"
     assert state.external_inbounds[0].tag == "extra"
+    assert state.clients[0].id == "123456789"
+    assert state.clients[0].telegram_id == "123456789"
     assert state.clients[0].effective_sub_id == "personal-token"
     assert state.clients[0].legacy_subscription_ids == {"123456789"}
     assert effective_inbound_tags(state, state.clients[0]) == ["eu", "extra"]
     assert state.subscription_types["default"].profile_title == "base64:VGVzdA=="
-    assert state.subscription_types["default"].happ_provider_id == "GP7N53Lz"
-    assert state.subscription_types["abroad"].happ_provider_id == "GP7N53Lz"
+    assert state.subscription_types["default"].happ_provider_id == state.subscription_types["abroad"].happ_provider_id
     assert state.subscription_types["default"].routing_enable is True
-
-
-def test_load_state_picks_up_atomic_data_file_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    data_file = tmp_path / "data.json"
-    write_json(data_file, valid_state())
-    store = ControlPlaneStore(data_file)
-
-    assert store.load_state().clients[0].comment == "Kirill"
-
-    replacement = tmp_path / "data.json.new"
-    state = valid_state()
-    state["clients"] = [{"id": "123", "comment": "Updated", "subId": "updated-token"}]
-    write_json(replacement, state)
-    os.replace(replacement, data_file)
-
-    assert store.load_state().clients[0].comment == "Updated"
-
-
-def test_client_inbound_tags_override_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    state = valid_state()
-    state["clients"] = [{"id": "123", "comment": "Override", "inboundTags": ["extra"]}]
-    write_json(tmp_path / "data.json", state)
-
-    loaded = ControlPlaneStore(tmp_path / "data.json").load_state()
-
-    assert effective_inbound_tags(loaded, loaded.clients[0]) == ["extra"]
 
 
 @pytest.mark.parametrize(
@@ -118,64 +86,52 @@ def test_client_inbound_tags_override_defaults(tmp_path: Path, monkeypatch: pyte
         (["extra"], {}, ["extra"]),
         (["extra"], {"inboundTags": ["eu"]}, ["extra"]),
         (["extra"], {"abroadInboundTags": ["eu"]}, ["eu"]),
-        (None, {"inboundTags": ["extra"], "abroadInboundTags": ["eu"]}, ["eu"]),
+        (None, {"inboundTags": ["extra"], "abroadInboundTags": []}, []),
     ],
 )
-def test_abroad_inbound_tags_fall_back_from_client_to_global_abroad_to_default(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    global_abroad: list[str] | None,
-    client_fields: dict[str, object],
-    expected: list[str],
+def test_imported_abroad_defaults_preserve_absent_and_empty_lists(
+    tmp_path: Path, global_abroad: list[str] | None, client_fields: dict[str, object], expected: list[str]
 ) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    state = valid_state()
-    state["clients"] = [{"id": "123", "comment": "Client", **client_fields}]
+    raw = legacy_configuration()
+    raw["clients"] = [{"id": "123", **client_fields}]
     if global_abroad is not None:
-        state["defaultClientAbroadInboundTags"] = global_abroad
-    write_json(tmp_path / "data.json", state)
-
-    loaded = ControlPlaneStore(tmp_path / "data.json").load_state()
-
-    assert effective_inbound_tags(loaded, loaded.clients[0], "abroad") == expected
-
-
-def test_provisioned_inbound_tags_cover_regular_and_abroad_sets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    state = valid_state()
-    state["clients"] = [{"id": "123", "comment": "Client", "inboundTags": ["extra"], "abroadInboundTags": ["eu"]}]
-    write_json(tmp_path / "data.json", state)
-
-    loaded = ControlPlaneStore(tmp_path / "data.json").load_state()
-
-    assert provisioned_inbound_tags(loaded, loaded.clients[0]) == ["extra", "eu"]
-
-
-def test_legacy_types_project_independently_before_edits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    legacy = valid_state()
-    legacy["clients"] = [{"id": "123", "inbound_tags": [], "abroad_inbound_tags": None}]
-    legacy["default_client_abroad_inbound_tags"] = None
-    path = tmp_path / "latest.json"
-    write_json(path, legacy)
-    store = ControlPlaneStore(path)
-    initial = store.snapshot()
-
-    draft = normalize_subscription_types(initial.raw)
-    draft["subscriptionTypes"]["default"]["inboundTags"].reverse()
-    draft["subscriptionTypes"]["default"]["profileTitle"] = "New title"
-    store.commit(draft, expected_revision=initial.revision.id, actor="Owner", description="Edit default")
+        raw["defaultClientAbroadInboundTags"] = global_abroad
+    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
 
     state = store.load_state()
+
+    assert effective_inbound_tags(state, state.clients[0], "abroad") == expected
+
+
+def test_provisioned_inbounds_cover_default_and_abroad_sets(tmp_path: Path) -> None:
+    raw = legacy_configuration()
+    raw["clients"] = [{"id": "123", "inboundTags": ["extra"], "abroadInboundTags": ["eu"]}]
+    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
+
+    state = store.load_state()
+
+    assert provisioned_inbound_tags(state, state.clients[0]) == ["extra", "eu"]
+
+
+def test_legacy_types_project_independently_before_edits(tmp_path: Path) -> None:
+    raw = legacy_configuration()
+    raw["clients"] = [{"id": "123", "inbound_tags": [], "abroad_inbound_tags": None}]
+    raw["default_client_abroad_inbound_tags"] = None
+    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
+    initial = store.snapshot()
+    draft = store.snapshot().raw
+    draft["subscriptionTypes"]["default"]["inboundTags"].reverse()
+    draft["subscriptionTypes"]["default"]["profileTitle"] = "New title"
+
+    store.commit(draft, expected_revision=initial.revision.id, actor="Owner", description="Edit default")
+    state = store.load_state()
+
     assert state.subscription_types["default"].inbound_tags == ["extra", "eu"]
     assert effective_inbound_tags(state, state.clients[0]) == []
     assert effective_inbound_tags(state, state.clients[0], "abroad") == ["eu", "extra"]
     assert subscription_metadata(state, "default").profile_title == "New title"
     assert subscription_metadata(state, "abroad").profile_title == "Test (Abroad)"
     assert store.read_revision(initial.revision.id) == initial
-    assert initial.raw == legacy
     assert store.list_revisions(record=("client", "123"), limit=10) == [initial.revision]
 
 
@@ -191,7 +147,8 @@ def test_legacy_delivery_metadata_is_copied_to_each_subscription(tmp_path: Path)
         "routing": "happ://routing/onadd/eyJhIjogMX0=",
         "routingEnable": True,
     }
-    state = ControlPlaneStore(tmp_path / "latest.json").validate_raw({"subscription": metadata})
+    raw = normalize_legacy_configuration({"subscription": metadata}, {})
+    state = seed_store(tmp_path / "state.db", raw).load_state()
 
     assert subscription_metadata(state, "default").model_dump(by_alias=True, exclude_none=True) == metadata
     assert subscription_metadata(state, "abroad").model_dump(by_alias=True, exclude_none=True) == {
@@ -201,10 +158,7 @@ def test_legacy_delivery_metadata_is_copied_to_each_subscription(tmp_path: Path)
     }
 
 
-def test_imports_intermediate_metadata_without_overwriting_type_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HELP_URL", "https://example.test/help")
+def test_imports_intermediate_metadata_without_overwriting_type_fields(tmp_path: Path) -> None:
     raw = {
         "subscription_types": {
             "default": {"label": "Основная", "inboundTags": [], "profile_update_interval": 4},
@@ -217,19 +171,15 @@ def test_imports_intermediate_metadata_without_overwriting_type_fields(
             "announce": "Maintenance",
         },
     }
-    path = tmp_path / "latest.json"
-    write_json(path, raw)
-    store = ControlPlaneStore(path)
+    store = seed_store(
+        tmp_path / "state.db", normalize_legacy_configuration(raw, {"HELP_URL": "https://example.test/help"})
+    )
     initial = store.snapshot()
 
     store.update_subscription("announce", None, actor="Telegram", description="Announcement cleared")
 
     state = store.load_state()
-    saved = store.snapshot().raw
-    assert "subscription" not in saved
-    assert saved["subscription_types"]["work"]["supportUrl"] == "${{ env.HELP_URL }}"
     assert store.read_revision(initial.revision.id) == initial
-    assert initial.raw == raw
     assert subscription_metadata(state, "default").profile_update_interval == 4
     assert subscription_metadata(state, "default").announce is None
     assert subscription_metadata(state, "abroad").profile_update_interval == 3
@@ -241,18 +191,16 @@ def test_imports_intermediate_metadata_without_overwriting_type_fields(
 
 @pytest.mark.parametrize("cleared_routing", [None, ""])
 def test_clearing_default_routing_removes_its_mode(tmp_path: Path, cleared_routing: str | None) -> None:
-    path = tmp_path / "latest.json"
     work = {"label": "Work", "inboundTags": [], "routing": "work policy", "routingEnable": False}
-    write_json(
-        path,
+    store = seed_store(
+        tmp_path / "state.db",
         {
             "subscriptionTypes": {
                 "default": {"label": "Основная", "inboundTags": [], "routing": "main policy", "routing_enable": True},
                 "work": work,
-            },
+            }
         },
     )
-    store = ControlPlaneStore(path)
 
     store.update_subscription("routing", cleared_routing, actor="Telegram", description="Routing cleared")
 
@@ -273,59 +221,61 @@ def test_clearing_default_routing_removes_its_mode(tmp_path: Path, cleared_routi
         ({"default": {"label": "Default", "inboundTags": []}}, {"travel": []}, "unknown subscription type"),
     ],
 )
-def test_subscription_type_references_are_validated(
+def test_invalid_subscription_types_do_not_publish(
     tmp_path: Path, types: object, overrides: object, error: str
 ) -> None:
-    raw = {"subscriptionTypes": types, "clients": [{"id": "1", "subscriptionInbounds": overrides}]}
+    store = seed_store(tmp_path / "state.db", {})
+    initial = store.snapshot()
+    invalid = {"subscriptionTypes": types, "clients": [{"id": "1", "subscriptionInbounds": overrides}]}
+
     with pytest.raises(StateValidationError, match=error):
-        ControlPlaneStore(tmp_path / "latest.json").validate_raw(raw)
+        store.commit(invalid, expected_revision=initial.revision.id, actor="Owner", description="Invalid")
+
+    assert store.snapshot() == initial
 
 
-def test_legacy_client_without_subscription_id_keeps_client_id_alias() -> None:
-    client = ClientRecord.model_validate({"id": "123", "comment": "Existing"})
+def test_legacy_client_keeps_implicit_subscription_alias(tmp_path: Path) -> None:
+    raw = normalize_legacy_configuration({"clients": [{"id": "123", "comment": "Existing"}]}, {})
+    store = seed_store(tmp_path / "state.db", raw)
+    [client] = store.load_state().clients
 
     assert client.effective_sub_id == "123"
     assert client.legacy_subscription_ids == {"123"}
 
 
-def test_resolves_env_templates_in_any_json_string_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("NODE_HOST", "resolved.example.test")
-    monkeypatch.setenv("NODE_PORT", "443")
-    monkeypatch.setenv("NODE_API_TOKEN", "api-token")
-    monkeypatch.setenv("PROFILE_TITLE", "base64:UmVzb2x2ZWQ=")
-    state = valid_state()
-    state["nodes"] = [
-        {
-            "id": 1,
-            "host": "${{ env.NODE_HOST }}",
-            "port": "${{ env.NODE_PORT }}",
-            "basePath": "panel",
-            "apiToken": "${{ env.NODE_API_TOKEN }}",
-            "inbounds": [{"tag": "eu", "label": "EU", "xuiInboundId": 1}],
-        }
-    ]
-    state["subscription"] = {"profileTitle": "${{ env.PROFILE_TITLE }}"}
-    write_json(tmp_path / "data.json", state)
+def test_legacy_templates_are_resolved_once_in_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.db"
+    raw = legacy_configuration()
+    raw["nodes"][0]["host"] = "${{ env.NODE_HOST }}"
+    raw["nodes"][0]["port"] = "${{ env.NODE_PORT }}"
+    raw["subscription"] = {"profileTitle": "${{ env.PROFILE_TITLE }}"}
+    environment = {
+        **LEGACY_ENV,
+        "NODE_HOST": "resolved.example.test",
+        "NODE_PORT": "443",
+        "PROFILE_TITLE": "base64:UmVzb2x2ZWQ=",
+    }
+    store = seed_store(path, normalize_legacy_configuration(raw, environment))
+    initial = store.snapshot()
+    monkeypatch.setenv("EU_API_TOKEN", "changed-api-token")
+    monkeypatch.setenv("PROFILE_TITLE", "Changed")
 
-    loaded = ControlPlaneStore(tmp_path / "data.json").load_state()
+    store.update_subscription("announce", "Maintenance", actor="Telegram", description="Announcement updated")
+    reopened = ControlPlaneStore(path)
+    loaded = reopened.load_state()
 
+    assert reopened.read_revision(initial.revision.id) == initial
     assert loaded.nodes[0].host == "resolved.example.test"
     assert loaded.nodes[0].port == 443
-    assert loaded.nodes[0].base_path == "/panel/"
-    assert loaded.nodes[0].api_token == "api-token"
+    assert loaded.nodes[0].api_token == "eu-token"
     assert subscription_metadata(loaded, "default").profile_title == "base64:UmVzb2x2ZWQ="
     assert subscription_metadata(loaded, "abroad").profile_title == "Resolved (Abroad)"
+    assert subscription_metadata(loaded, "default").announce == "Maintenance"
 
 
-def test_rejects_unresolved_env_template_with_file_context(tmp_path: Path) -> None:
-    write_json(tmp_path / "data.json", valid_state())
-
-    with pytest.raises(StateValidationError) as error:
-        ControlPlaneStore(tmp_path / "data.json").load_state()
-
-    message = str(error.value)
-    assert "data.json" in message
-    assert "EU_API_TOKEN" in message
+def test_legacy_import_rejects_unresolved_environment_variable() -> None:
+    with pytest.raises(MigrationError, match="EU_API_TOKEN"):
+        normalize_legacy_configuration(legacy_configuration(), {})
 
 
 @pytest.mark.parametrize(
@@ -340,322 +290,176 @@ def test_rejects_unresolved_env_template_with_file_context(tmp_path: Path) -> No
         (lambda state: state.update({"defaultClientInboundTags": ["missing"]}), "unknown inbound tag"),
         (lambda state: state.update({"defaultClientAbroadInboundTags": ["missing"]}), "unknown inbound tag"),
         (
-            lambda state: state.update(
-                {"clients": [{"id": "123", "comment": "Bad", "abroadInboundTags": ["missing"]}]}
-            ),
+            lambda state: state.update({"clients": [{"id": "123", "abroadInboundTags": ["missing"]}]}),
             "unknown inbound tag",
         ),
         (
-            lambda state: state.update({"clients": [{"id": "123", "comment": "Bad", "inboundTags": ["missing"]}]}),
+            lambda state: state.update({"clients": [{"id": "123", "inboundTags": ["missing"]}]}),
             "unknown inbound tag",
         ),
         (
-            lambda state: state.update({"clients": [{"id": "123", "comment": "Bad", "inboundTags": ["eu", "eu"]}]}),
+            lambda state: state.update({"clients": [{"id": "123", "inboundTags": ["eu", "eu"]}]}),
             "duplicate inbound tag",
+        ),
+        (
+            lambda state: state.update(
+                {"externalInbounds": [{"tag": "extra", "label": "EU", "uri": "vless://example#EU"}]}
+            ),
+            "duplicate inbound label",
         ),
     ],
 )
-def test_rejects_invalid_tag_references(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mutate: object,
-    expected: str,
-) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    state = valid_state()
-    mutate(state)  # type: ignore[operator]
-    write_json(tmp_path / "data.json", state)
+def test_rejects_invalid_legacy_inbound_assignments(mutate: Callable[[RawConfiguration], None], expected: str) -> None:
+    raw = legacy_configuration()
+    mutate(raw)
+
+    with pytest.raises(MigrationError, match=expected):
+        normalize_legacy_configuration(raw, LEGACY_ENV)
+
+
+def test_legacy_import_rejects_unsupported_persisted_field_names() -> None:
+    raw = legacy_configuration()
+    raw["subscription"] = {"profile-title": "base64:VGVzdA=="}
+
+    with pytest.raises(MigrationError, match="extra_forbidden"):
+        normalize_legacy_configuration(raw, LEGACY_ENV)
+
+
+@pytest.mark.parametrize("relative_path", ["state.db", "missing/state.db"])
+def test_verify_ready_rejects_uninitialized_paths(tmp_path: Path, relative_path: str) -> None:
+    path = tmp_path / relative_path
+    (tmp_path / "nodes.json").write_text("[]", encoding="utf-8")
 
     with pytest.raises(StateValidationError) as error:
-        ControlPlaneStore(tmp_path / "data.json").load_state()
+        ControlPlaneStore(path).verify_ready()
 
-    assert expected in str(error.value)
-
-
-def test_rejects_old_persisted_field_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    state = valid_state()
-    state["subscription"] = {"profile-title": "base64:VGVzdA=="}
-    write_json(tmp_path / "data.json", state)
-
-    with pytest.raises(StateValidationError) as error:
-        ControlPlaneStore(tmp_path / "data.json").load_state()
-
-    assert "profile-title" in str(error.value)
+    assert error.value.file_path == path
+    assert not path.exists()
 
 
-def test_verify_ready_rejects_missing_data_file_parent_directory(tmp_path: Path) -> None:
-    missing_file = tmp_path / "missing" / "data.json"
+def test_verify_ready_accepts_initialized_database(tmp_path: Path) -> None:
+    store = seed_store(tmp_path / "state.db", {})
 
-    with pytest.raises(StateValidationError) as error:
-        ControlPlaneStore(missing_file).verify_ready()
-
-    assert "data file parent directory does not exist" in str(error.value)
+    store.verify_ready()
 
 
-def test_verify_ready_rejects_missing_required_file_even_when_old_files_exist(tmp_path: Path) -> None:
-    write_json(tmp_path / "nodes.json", [])
-    write_json(tmp_path / "clients.json", [])
-    write_json(tmp_path / "inbounds.json", [])
-    write_json(tmp_path / "subscription.json", {})
+def test_client_writes_update_current_state_and_revision(tmp_path: Path) -> None:
+    raw = normalize_legacy_configuration(legacy_configuration(), LEGACY_ENV)
+    store = seed_store(tmp_path / "state.db", raw)
+    initial = store.snapshot()
+    existing_nodes = store.load_nodes()
+    existing_clients = store.load_state().clients
+    added = ClientRecord(id="123", comment="Test", subId="legacy")
 
-    with pytest.raises(StateValidationError) as error:
-        ControlPlaneStore(tmp_path / "data.json").verify_ready()
+    store.upsert_client(added.id, lambda _: added, actor="Owner", description="Add client")
 
-    message = str(error.value)
-    assert "data.json" in message
-    assert "required data file is missing" in message
-
-
-def test_verify_ready_accepts_existing_data_file(tmp_path: Path) -> None:
-    write_json(tmp_path / "data.json", valid_state())
-
-    ControlPlaneStore(tmp_path / "data.json").verify_ready()
+    current = store.snapshot()
+    assert store.load_state().clients == [*existing_clients, added]
+    assert store.load_nodes() == existing_nodes
+    assert current.revision.id == initial.revision.id + 1
+    assert store.read_revision(initial.revision.id) == initial
 
 
-def test_atomic_client_write_replaces_full_state_with_valid_json(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    write_json(tmp_path / "data.json", valid_state())
-    store = ControlPlaneStore(tmp_path / "data.json")
+def test_invalid_client_assignment_does_not_publish(tmp_path: Path) -> None:
+    store = seed_store(tmp_path / "state.db", {})
+    initial = store.snapshot()
+    invalid = ClientRecord(id="123", subscriptionInbounds={"default": ["unknown"]})
 
-    store.save_clients([ClientRecord(id="123", comment="Test", subId="legacy")])
+    with pytest.raises(StateValidationError, match="unknown inbound tag"):
+        store.upsert_client(invalid.id, lambda _: invalid, actor="Owner", description="Invalid assignment")
 
-    saved = json.loads((tmp_path / "data.json").read_text(encoding="utf-8"))
-    assert saved["clients"] == [{"id": "123", "comment": "Test", "subId": "legacy"}]
-    assert saved["nodes"][0]["inbounds"][0]["xuiInboundId"] == 1
-    assert list(tmp_path.glob(".data.json.*.tmp")) == []
+    assert store.snapshot() == initial
+    assert store.list_revisions() == [initial.revision]
 
 
-def test_invalid_serialized_client_is_not_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    original = valid_state()
-    write_json(tmp_path / "data.json", original)
+def test_inbound_flags_round_trip_through_storage(tmp_path: Path) -> None:
+    raw = legacy_configuration()
+    raw["externalInbounds"][0].update(critical=True, outage=True)
+    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
 
-    with pytest.raises(StateValidationError):
-        ControlPlaneStore(tmp_path / "data.json").save_clients([{"id": "", "comment": "bad"}])  # type: ignore[list-item]
-
-    assert json.loads((tmp_path / "data.json").read_text(encoding="utf-8")) == original
-
-
-def test_subscription_metadata_defaults_are_valid() -> None:
-    assert SubscriptionMetadata() == SubscriptionMetadata.model_validate({})
-
-
-def test_inbound_labels_must_be_unique_across_nodes_and_external_inbounds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    state = valid_state()
-    state["externalInbounds"] = [{"tag": "extra", "label": "EU", "uri": "vless://example#EU"}]
-    write_json(tmp_path / "data.json", state)
-
-    with pytest.raises(StateValidationError, match="duplicate inbound label"):
-        ControlPlaneStore(tmp_path / "data.json").load_state()
-
-
-def test_inbound_flags_default_to_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    state = valid_state()
-    state["externalInbounds"] = [
-        {"tag": "extra", "label": "Extra", "uri": "vless://example#Extra", "critical": True, "outage": True}
-    ]
-    write_json(tmp_path / "data.json", state)
-
-    loaded = ControlPlaneStore(tmp_path / "data.json").load_state()
+    loaded = store.load_state()
 
     assert (loaded.nodes[0].inbounds[0].critical, loaded.nodes[0].inbounds[0].outage) == (False, False)
     assert (loaded.external_inbounds[0].critical, loaded.external_inbounds[0].outage) == (True, True)
 
 
-def test_first_snapshot_and_edits_preserve_raw_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "resolved-value")
-    monkeypatch.setenv("PROFILE_TITLE", "base64:VGVzdA==")
-    original = valid_state()
-    original["subscription"] = {"profileTitle": "${{ env.PROFILE_TITLE }}"}
-    path = tmp_path / "latest.json"
-    write_json(path, original)
-    store = ControlPlaneStore(path)
-
-    store.verify_ready()
+def test_same_telegram_update_leaves_history_unchanged(tmp_path: Path) -> None:
+    store = seed_store(tmp_path / "state.db", {"subscription": {"announce": "Same"}})
     initial = store.snapshot()
-    store.update_subscription("announce", "Maintenance", actor="Telegram", description="Announcement updated")
-    reopened = ControlPlaneStore(path)
 
-    assert reopened.read_revision(initial.revision.id) == initial
-    assert initial.raw == original
-    saved = json.loads(path.read_bytes())
-    assert saved["nodes"] == original["nodes"]
-    assert "subscription" not in saved
-    assert saved["subscriptionTypes"]["default"]["announce"] == "Maintenance"
-    assert saved["subscriptionTypes"]["default"]["profileTitle"] == "${{ env.PROFILE_TITLE }}"
-    assert "base64:VGVzdA==" not in path.read_text(encoding="utf-8")
-    assert subscription_metadata(reopened.load_state(), "default").profile_title == "base64:VGVzdA=="
-    assert subscription_metadata(reopened.load_state(), "abroad").profile_title == "Test (Abroad)"
-    assert [revision.actor for revision in reopened.list_revisions()] == ["Telegram", "Система"]
+    store.update_subscription("announce", "Same", actor="Telegram", description="Repeated delivery")
 
-
-def test_no_op_leaves_current_file_and_history_unchanged(tmp_path: Path) -> None:
-    path = tmp_path / "latest.json"
-    path.write_text('{"subscription": {"announce": "Same"}, "clients": []}', encoding="utf-8")
-    store = ControlPlaneStore(path)
-    baseline = store.snapshot()
-    before = path.read_bytes()
-
-    result = store.commit(
-        normalize_subscription_types({"clients": [], "subscription": {"announce": "Same"}}),
-        expected_revision=baseline.revision.id,
-        actor="Owner",
-        description="Same",
-    )
-    store.update_subscription("announce", "Same", actor="Telegram", description="Same")
-
-    assert path.read_bytes() == before
-    assert store.list_revisions() == [result] == [baseline.revision]
+    assert store.snapshot() == initial
+    assert store.list_revisions() == [initial.revision]
 
 
 def test_subscription_type_order_is_saved_and_restored(tmp_path: Path) -> None:
-    path = tmp_path / "latest.json"
     types = {
         "default": {"label": "Default", "inboundTags": []},
         "work": {"label": "Work", "inboundTags": []},
     }
-    write_json(path, {"subscriptionTypes": types})
-    store = ControlPlaneStore(path)
+    store = seed_store(tmp_path / "state.db", {"subscriptionTypes": types})
     initial = store.snapshot()
     reordered = {"subscriptionTypes": {"work": types["work"], "default": types["default"]}}
 
     changed = store.commit(reordered, expected_revision=initial.revision.id, actor="Owner", description="Reorder")
+
     assert changed.id != initial.revision.id
     assert list(store.load_state().subscription_types) == ["work", "default"]
 
-    restored = store.restore(initial.raw)
-    assert restored.id != changed.id
+    restored = store.commit(
+        initial.raw,
+        expected_revision=changed.id,
+        actor="Owner",
+        description="Restore",
+        restored_from=initial.revision.id,
+    )
+    assert restored.id == changed.id + 1
     assert list(store.load_state().subscription_types) == ["default", "work"]
 
 
-def test_client_override_update_preserves_unedited_environment_references(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("EU_API_TOKEN", "eu-token")
-    monkeypatch.setenv("ONLY_TAG", "eu")
-    original = valid_state()
-    original["clients"] = [{"id": "123", "inboundTags": ["${{ env.ONLY_TAG }}"], "abroadInboundTags": ["extra"]}]
-    path = tmp_path / "latest.json"
-    write_json(path, original)
-    store = ControlPlaneStore(path)
-    client = store.load_clients()[0]
-
+def test_client_override_update_preserves_resolved_tags_and_explicit_empty_list(tmp_path: Path) -> None:
+    raw = legacy_configuration()
+    raw["clients"] = [{"id": "123", "inboundTags": ["${{ env.ONLY_TAG }}"], "abroadInboundTags": ["extra"]}]
+    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, {**LEGACY_ENV, "ONLY_TAG": "eu"}))
+    [client] = store.load_state().clients
     updated = client.model_copy(update={"subscription_inbounds": {"default": ["extra", "eu"], "abroad": []}})
-    store.save_clients([updated])
 
+    store.upsert_client(updated.id, lambda _: updated, actor="Owner", description="Update overrides")
+
+    assert store.load_state().clients == [updated]
     assert store.snapshot().raw["clients"][0]["subscriptionInbounds"] == {
-        "default": ["extra", "${{ env.ONLY_TAG }}"],
+        "default": ["extra", "eu"],
         "abroad": [],
     }
-    assert store.load_clients() == [updated]
 
 
-def test_stale_write_cannot_overwrite_manual_replacement(tmp_path: Path) -> None:
-    path = tmp_path / "latest.json"
-    write_json(path, {})
-    store = ControlPlaneStore(path)
+def test_stale_edit_cannot_overwrite_published_telegram_change(tmp_path: Path) -> None:
+    path = tmp_path / "state.db"
+    store = seed_store(path, {})
     initial = store.snapshot()
-    manual = {"subscription": {"announce": "Manual"}}
-    replacement = tmp_path / "data.json.new"
-    write_json(replacement, manual)
-    os.replace(replacement, path)
+    peer = ControlPlaneStore(path)
+    peer.update_subscription("announce", "Published", actor="Telegram", description="Update")
+    newest = store.snapshot()
 
     with pytest.raises(RevisionConflictError) as error:
-        store.commit({}, expected_revision=initial.revision.id, actor="Owner", description="Old draft")
+        store.commit(
+            initial.raw,
+            expected_revision=initial.revision.id,
+            actor="Owner",
+            description="Old draft",
+        )
 
-    external = store.snapshot()
-    assert external.raw == manual
-    assert error.value.current_revision == external.revision.id
-    assert external.revision.actor == "Внешнее изменение"
-    assert store.list_revisions() == [external.revision, initial.revision]
-
-
-def test_two_store_instances_cannot_commit_the_same_revision(tmp_path: Path) -> None:
-    path = tmp_path / "latest.json"
-    write_json(path, {})
-    store = ControlPlaneStore(path)
-    initial = store.snapshot().revision.id
-    both_writers = Barrier(2, timeout=10)
-
-    def try_commit(announcement: str) -> bool:
-        writer = ControlPlaneStore(path)
-        both_writers.wait()
-        try:
-            writer.commit(
-                {"subscription": {"announce": announcement}},
-                expected_revision=initial,
-                actor="Owner",
-                description="Announcement updated",
-            )
-        except RevisionConflictError:
-            return False
-        return True
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        assert sorted(executor.map(try_commit, ["First", "Second"])) == [False, True]
-
-    assert len(store.list_revisions()) == 2
-    assert subscription_metadata(store.load_state(), "default").announce in {"First", "Second"}
+    assert error.value.current_revision == newest.revision.id
+    assert store.snapshot() == newest
+    assert store.list_revisions(before=newest.revision.id, limit=1) == [initial.revision]
 
 
-def test_history_indexes_old_snapshots_without_blocking_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "latest.json"
-    write_json(path, {})
-    store = ControlPlaneStore(path)
-    initial = store.snapshot().revision
-    store.update_subscription("announce", "Before indexing", actor="Telegram", description="Announcement changed")
-    head = store.snapshot().revision
-    entered, release = Event(), Event()
-    old_reads = []
-    read_bytes = Path.read_bytes
-
-    def pause_old_snapshot(file: Path) -> bytes:
-        if file == tmp_path / f"{initial.id}.json":
-            old_reads.append(file)
-            entered.set()
-            assert release.wait(10)
-        return read_bytes(file)
-
-    monkeypatch.setattr(Path, "read_bytes", pause_old_snapshot)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first_page = executor.submit(store.list_revisions, limit=1)
-        try:
-            assert entered.wait(5)
-            writer = executor.submit(
-                store.update_subscription, "announce", "While indexing", actor="Telegram", description="Changed"
-            )
-            writer.result(timeout=5)
-        finally:
-            release.set()
-        assert first_page.result(timeout=5) == [head]
-
-    assert [revision.id for revision in store.list_revisions(limit=1)] == [head.id + 1]
-    assert store.list_revisions(before=head.id, limit=1) == [initial]
-    assert len(old_reads) == 1
-
-
-@pytest.mark.parametrize("installed_revision", [False, True])
-def test_reopens_with_matching_current_and_history_after_process_exit(tmp_path: Path, installed_revision: bool) -> None:
-    path = tmp_path / "latest.json"
-    write_json(path, {})
-    store = ControlPlaneStore(path)
-    initial = store.snapshot()
-    stable = store.commit(
-        {"subscription": {"announce": "Stable"}},
-        expected_revision=initial.revision.id,
-        actor="Owner",
-        description="Stable",
-    )
-    assert store.list_revisions(limit=1) == [stable]
+@pytest.mark.parametrize("committed", [False, True])
+def test_reopens_with_matching_current_and_history_after_process_exit(tmp_path: Path, committed: bool) -> None:
+    path = tmp_path / "state.db"
+    store = seed_store(path, {"subscription": {"announce": "Stable"}})
+    stable = store.snapshot()
 
     child = subprocess.run(
         [
@@ -663,28 +467,35 @@ def test_reopens_with_matching_current_and_history_after_process_exit(tmp_path: 
             "-c",
             """
 import os
+import sqlite3
 import sys
 from pathlib import Path
+from unittest.mock import patch
+
 from vpn_control_plane.data import ControlPlaneStore
 
-path = Path(sys.argv[1])
-link = os.link
+connect = sqlite3.connect
 
-def interrupted_link(source, destination, **kwargs):
-    if destination == path.parent / f"{int(sys.argv[3]) + 1}.json":
+class InterruptedConnection(sqlite3.Connection):
+    def commit(self):
         if sys.argv[2] == 'True':
-            link(source, destination, **kwargs)
+            super().commit()
         os._exit(91)
-    link(source, destination, **kwargs)
 
-os.link = interrupted_link
-store = ControlPlaneStore(path)
-store.commit({'subscription': {'announce': 'In flight'}}, expected_revision=int(sys.argv[3]),
-             actor='Owner', description='In-flight change')
+def connect_for_publication(*args, **kwargs):
+    return connect(*args, **kwargs, factory=InterruptedConnection)
+
+store = ControlPlaneStore(Path(sys.argv[1]))
+raw = store.snapshot().raw
+raw['subscriptionTypes']['default']['announce'] = 'In flight'
+with patch.object(sqlite3, 'connect', connect_for_publication):
+    store.commit(
+        raw, expected_revision=int(sys.argv[3]), actor='Owner', description='In-flight change', apply=True,
+    )
 """,
             str(path),
-            str(installed_revision),
-            str(stable.id),
+            str(committed),
+            str(stable.revision.id),
         ],
         check=False,
         capture_output=True,
@@ -695,36 +506,42 @@ store.commit({'subscription': {'announce': 'In flight'}}, expected_revision=int(
     assert child.returncode == 91, child.stderr
     reopened = ControlPlaneStore(path)
     reopened.verify_ready()
-    current = reopened.snapshot()
-    expected_announcement = "In flight" if installed_revision else "Stable"
-    expected_revision = stable.id + installed_revision
-    assert current.raw == {"subscription": {"announce": expected_announcement}}
-    assert [revision.id for revision in reopened.list_revisions()] == list(range(expected_revision, 0, -1))
-    assert current.revision.description == ("In-flight change" if installed_revision else "Stable")
-    confirmed = reopened.read_revision(stable.id)
-    assert confirmed is not None
-    assert confirmed.raw["subscription"]["announce"] == "Stable"
+    new_id = stable.revision.id + 1
+    latest = reopened.snapshot()
+    assert reopened.read_revision(stable.revision.id) == stable
+    if committed:
+        assert latest.revision.id == new_id
+        assert latest.raw["subscriptionTypes"]["default"]["announce"] == "In flight"
+        assert reopened.list_revisions(limit=2) == [latest.revision, stable.revision]
+        assert reopened.read_application(new_id) == {"status": "unverified", "results": []}
+    else:
+        assert latest == stable
+        assert reopened.read_revision(new_id) is None
+        assert reopened.read_application(new_id) is None
 
 
-def test_numbered_files_are_raw_and_latest_is_one_relative_link(tmp_path: Path) -> None:
-    path = tmp_path / "data" / "latest.json"
-    path.parent.mkdir()
-    original = b'{"clients": [], "nodes": []}\n'
-    path.write_bytes(original)
-    store = ControlPlaneStore(path)
-    first = store.snapshot()
-    assert path.readlink() == Path("1.json")
-    assert (path.parent / "1.json").read_bytes() == original
-    second = store.commit({"clients": []}, expected_revision=first.revision.id, actor="Owner", description="Edit")
-    assert path.readlink() == Path("2.json")
-    assert json.loads(path.read_bytes()) == {"clients": []}
-    assert path.samefile(path.parent / "2.json")
-    assert (path.parent / "2.json").stat().st_mode & 0o222 == 0
-    moved = tmp_path / "relocated"
-    path.parent.rename(moved)
-    reopened = ControlPlaneStore(moved / "latest.json")
-    restored = reopened.restore(first.raw)
-    assert restored.id == second.id + 1
-    assert (moved / "latest.json").readlink() == Path("3.json")
-    assert (moved / "1.json").read_bytes() == original
-    assert reopened.read_revision(2).raw == {"clients": []}
+def test_startup_recovers_uncommitted_sqlite_pages_after_process_exit(tmp_path: Path) -> None:
+    store = seed_store(tmp_path / "state.db", {"subscription": {"announce": "Published"}})
+    published = store.snapshot()
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA cache_size=2")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE config_revision SET snapshot_ciphertext=randomblob(4000000)")
+os._exit(0)
+""",
+            str(store.data_file),
+        ],
+        check=True,
+    )
+    assert Path(f"{store.data_file}-journal").is_file()
+
+    store.verify_ready()
+
+    assert store.snapshot() == published
+    assert store.read_revision(published.revision.id) == published

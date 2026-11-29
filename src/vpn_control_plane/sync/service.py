@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from vpn_control_plane.data import (
@@ -47,14 +48,22 @@ class _NodePlan:
     node: NodeRecord
     targets: list[tuple[ClientRecord, list[int]]]
 
+    def changed_targets(self, before: _NodePlan | None) -> list[tuple[ClientRecord, list[int]]]:
+        if before is None or node_connection(before.node) != node_connection(self.node):
+            return self.targets
+        old = {client.id: (client_panel_fields(client), set(ids)) for client, ids in before.targets}
+        return [
+            (client, ids)
+            for client, ids in self.targets
+            if old.get(client.id) != (client_panel_fields(client), set(ids))
+        ]
+
 
 class ClientSyncService:
-    """Push ``data.json`` clients onto the 3x-ui nodes.
+    """Reconcile configured clients with their assigned 3x-ui inbounds.
 
-    For every client, ensure it exists on each node that hosts one of its inbounds with
-    the ``comment``/``subId``/``tgId`` recorded in ``data.json``; create missing clients
-    and attach missing inbounds. Clients present on a panel but absent from ``data.json``
-    are never touched, and nothing is ever deleted.
+    Create missing clients and attach missing inbounds using the stored comment, subId
+    and tgId. Leave other panel clients in place.
     """
 
     def __init__(
@@ -76,30 +85,38 @@ class ClientSyncService:
         previous: ControlPlaneState | None = None,
         current: ControlPlaneState | None = None,
     ) -> ClientSyncReport:
-        state = current if current is not None else await asyncio.to_thread(self._store.load_state)
+        async with nullcontext() if self._dry_run else self._store.panel_writes():
+            live = await asyncio.to_thread(self._store.load_state)
+            plans = self._build_node_plans(live)
+            if current is not None and current != live:
+                expected = self._build_node_plans(current)
+                # A new revision can change the subscription without changing the panels.
+                if plans.keys() != expected.keys() or any(
+                    len(plan.targets) != len(expected[node_id].targets) or plan.changed_targets(expected[node_id])
+                    for node_id, plan in plans.items()
+                ):
+                    raise ValueError("configuration was superseded before panel synchronization")
+            return await self._apply(plans, previous)
+
+    async def _apply(self, plans: dict[int, _NodePlan], previous: ControlPlaneState | None) -> ClientSyncReport:
         report = ClientSyncReport()
-        old_plans = {plan.node.id: plan for plan in self._build_node_plans(previous)} if previous is not None else {}
-        for plan in self._build_node_plans(state):
-            prior = old_plans.get(plan.node.id)
-            if prior and node_connection(prior.node) == node_connection(plan.node):
-                old = {c.id: (client_panel_fields(c), set(ids)) for c, ids in prior.targets}
-                plan.targets = [
-                    (c, ids) for c, ids in plan.targets if old.get(c.id) != (client_panel_fields(c), set(ids))
-                ]
-            if plan.targets:
+        old_plans = self._build_node_plans(previous) if previous is not None else {}
+        for node_id, plan in plans.items():
+            targets = plan.changed_targets(old_plans.get(node_id))
+            if targets:
                 errors = len(report.node_errors)
-                await self._sync_node(plan, report)
-                report.node_results[plan.node.id] = len(report.node_errors) == errors
+                await self._sync_node(_NodePlan(plan.node, targets), report)
+                report.node_results[node_id] = len(report.node_errors) == errors
         return report
 
-    def _build_node_plans(self, state: ControlPlaneState) -> list[_NodePlan]:
+    def _build_node_plans(self, state: ControlPlaneState) -> dict[int, _NodePlan]:
         catalog = build_inbound_catalog(state)
         plans: dict[int, _NodePlan] = {}
         for client in state.clients:
             for node, inbound_ids in client_node_targets(state, client, catalog):
                 plan = plans.setdefault(node.id, _NodePlan(node=node, targets=[]))
                 plan.targets.append((client, inbound_ids))
-        return list(plans.values())
+        return plans
 
     async def _sync_node(self, plan: _NodePlan, report: ClientSyncReport) -> None:
         client = self._node_client_factory(plan.node)

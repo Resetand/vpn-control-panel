@@ -8,14 +8,13 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from vpn_control_plane.config import Settings
 from vpn_control_plane.crons.base import interval_delays, run_iterations_forever
 from vpn_control_plane.data import ControlPlaneStore, ExternalSubscriptionRecord
 from vpn_control_plane.external_subscriptions.cache import (
+    FeedSource,
     ResolvedExternalInbound,
     ResolvedInbounds,
     ResolvedInboundsStore,
-    source_fingerprint,
 )
 from vpn_control_plane.external_subscriptions.parser import (
     ParsedSubscriptionEntry,
@@ -28,8 +27,6 @@ logger = logging.getLogger(__name__)
 Fetcher = Callable[[str], Awaitable[str]]
 
 _FETCH_TIMEOUT_SECONDS = 30.0
-# The loop wakes every minute and each subscription decides for itself (by updatedAt vs. its
-# updateInterval) whether it is time to refetch — so all cadence config lives in data.json.
 _TICK_SECONDS = 60
 
 
@@ -39,8 +36,7 @@ def build_resolved_inbounds(
     *,
     now: str,
 ) -> list[ResolvedExternalInbound]:
-    """Filter feed entries (by fragment) and assign each a stable slug, stamping `now` as the
-    refresh time. `updatedAt` is the marker the loop uses to decide when to refetch."""
+    """Filter feed entries by fragment and assign each a stable slug."""
     if subscription.inbound_filter is not None:
         pattern = re.compile(subscription.inbound_filter)
         entries = [entry for entry in entries if pattern.search(entry.label)]
@@ -53,7 +49,6 @@ def build_resolved_inbounds(
 class ExternalSubscriptionService:
     def __init__(
         self,
-        settings: Settings,
         store: ControlPlaneStore,
         *,
         fetcher: Fetcher | None = None,
@@ -61,7 +56,7 @@ class ExternalSubscriptionService:
     ) -> None:
         self._write_lock = asyncio.Lock()
         self._store = store
-        self._cache = ResolvedInboundsStore(settings.external_subscriptions_resolved_path)
+        self._cache = ResolvedInboundsStore(store)
         self._fetch = fetcher or _http_fetch
         self._now = now or (lambda: datetime.now(UTC))
 
@@ -75,18 +70,17 @@ class ExternalSubscriptionService:
     async def refresh_due(self) -> None:
         """Refresh only subscriptions whose updateInterval has elapsed (the loop's per-tick work)."""
         async with self._write_lock:
-            subscriptions = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
-            resolved = await asyncio.to_thread(self._cache.load, subscriptions)
-            now_dt = self._now()
-            due = [sub for sub in subscriptions if self._is_due(sub, resolved, now_dt)]
-            await self._refresh(due, now_dt)
+            sources = await asyncio.to_thread(self._cache.sources)
+            now = self._now()
+            due = [source for source in sources if _is_due(source, now)]
+            await self._refresh(due, now)
 
     async def refresh_all(self) -> ResolvedInbounds:
         """Force-refresh all configured sources and return the last known entries."""
         async with self._write_lock:
-            subscriptions = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
-            await self._refresh(subscriptions, self._now())
-            current = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
+            sources = await asyncio.to_thread(self._cache.sources)
+            await self._refresh(sources, self._now())
+            current = await asyncio.to_thread(self._store.load_feeds)
             return await asyncio.to_thread(self._cache.load, current)
 
     async def discover(self, subscription: ExternalSubscriptionRecord) -> list[ResolvedExternalInbound]:
@@ -95,40 +89,26 @@ class ExternalSubscriptionService:
 
     async def refresh_selected(self, names: set[str]) -> dict[str, bool]:
         async with self._write_lock:
-            sources = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
-            selected = [source for source in sources if source.name in names]
+            sources = await asyncio.to_thread(self._cache.sources)
+            selected = [source for source in sources if source.subscription.name in names]
             return await self._refresh(selected, self._now())
 
     async def _refresh(
         self,
-        to_refresh: list[ExternalSubscriptionRecord],
+        to_refresh: list[FeedSource],
         now_dt: datetime,
     ) -> dict[str, bool]:
-        if not to_refresh:
-            return {}
         now_iso = now_dt.isoformat()
-
-        # Fetch each distinct url at most once per cycle (subscriptions may share a url).
-        bodies = await self._fetch_bodies({subscription.url for subscription in to_refresh})
-
-        # The fetch may finish after the owner replaced its source.
-        current = (await asyncio.to_thread(self._store.load_state)).external_subscriptions
-        fingerprints = {subscription.name: source_fingerprint(subscription) for subscription in current}
-        updated = await asyncio.to_thread(self._cache.load, current)
+        bodies = await self._fetch_bodies({source.subscription.url for source in to_refresh})
         results: dict[str, bool] = {}
-        for subscription in to_refresh:
+        for source in to_refresh:
+            subscription = source.subscription
             body = bodies.get(subscription.url)
-            matches = fingerprints.get(subscription.name) == source_fingerprint(subscription)
-            available = body is not None and matches
-            results[subscription.name] = available
-            if body is None or not matches:
+            if body is None:
+                results[subscription.name] = False
                 continue
-            updated[subscription.name] = build_resolved_inbounds(
-                subscription, parse_subscription_body(body), now=now_iso
-            )
-
-        if any(results.values()):
-            await asyncio.to_thread(self._cache.save, updated, current)
+            entries = build_resolved_inbounds(subscription, parse_subscription_body(body), now=now_iso)
+            results[subscription.name] = await asyncio.to_thread(self._cache.save, source, entries, refreshed_at=now_dt)
         return results
 
     async def _fetch_bodies(self, urls: set[str]) -> dict[str, str | None]:
@@ -141,15 +121,11 @@ class ExternalSubscriptionService:
                 bodies[url] = None
         return bodies
 
-    def _is_due(self, subscription: ExternalSubscriptionRecord, resolved: ResolvedInbounds, now_dt: datetime) -> bool:
-        entries = resolved.get(subscription.name)
-        if not entries:
-            return True
-        try:
-            oldest = min(datetime.fromisoformat(entry.updated_at) for entry in entries)
-        except (ValueError, TypeError):
-            return True
-        return now_dt - oldest >= timedelta(minutes=subscription.update_interval)
+
+def _is_due(source: FeedSource, now: datetime) -> bool:
+    return source.refreshed_at is None or (
+        now - source.refreshed_at >= timedelta(minutes=source.subscription.update_interval)
+    )
 
 
 async def _http_fetch(url: str) -> str:
@@ -157,8 +133,3 @@ async def _http_fetch(url: str) -> str:
         response = await client.get(url, headers={"User-Agent": "vpn-control-plane"})
         response.raise_for_status()
         return response.text
-
-
-async def run_external_subscription_refresh(settings: Settings, store: ControlPlaneStore) -> None:
-    service = ExternalSubscriptionService(settings, store)
-    await service.run_forever()

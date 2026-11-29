@@ -10,8 +10,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from vpn_control_plane.data.configuration import ENV_TEMPLATE_RE, resolve_env_templates
+from vpn_control_plane.data.configuration import ENV_TEMPLATE_RE
 from vpn_control_plane.data.models import (
+    AdminConfiguration,
     ClientRecord,
     ControlPlaneState,
     ExternalCatalogInbound,
@@ -29,7 +30,6 @@ from vpn_control_plane.data.models import (
 )
 from vpn_control_plane.data.subscription_types import (
     normalize_subscription_metadata_patch,
-    normalize_subscription_types,
 )
 from vpn_control_plane.subscription.routing import is_valid_happ_routing
 
@@ -80,77 +80,20 @@ def fields_from(model: type[StateModel]) -> set[str]:
     return {field.alias or name for name, field in model.model_fields.items()}
 
 
-# Existing JSON accepts both Pydantic field names and wire aliases. Work in the wire
-# vocabulary and preserve original spellings when writing back an edited document.
-ALIASES: dict[str, str] = {
-    name: info.alias or name
-    for model in (
-        ControlPlaneState,
-        ClientRecord,
-        NodeRecord,
-        NodeInboundRecord,
-        ExternalInboundRecord,
-        ExternalSubscriptionRecord,
-        SubscriptionType,
-    )
-    for name, info in model.model_fields.items()
-    if info.alias
-}
-SUBSCRIPTION_MAPS = {"subscriptionTypes", "subscriptionInbounds"}
-
-
-def canonical(value: Any, field: str = "") -> Any:
-    if isinstance(value, list):
-        return [canonical(item) for item in value]
-    if isinstance(value, dict):
-        if field in SUBSCRIPTION_MAPS:
-            return {key: canonical(item) for key, item in value.items()}
-        result = {}
-        for key, item in value.items():
-            alias = ALIASES.get(key) or key
-            result[alias] = canonical(item, alias)
-        return result
-    return value
-
-
-def original_keys(edited: Any, original: Any, field: str = "", *, renamed: tuple[str, str] | None = None) -> Any:
-    if isinstance(original, dict) and isinstance(edited, dict):
-        if field in SUBSCRIPTION_MAPS:
-            return {key: original_keys(value, original.get(key), renamed=renamed) for key, value in edited.items()}
-        spellings = {ALIASES.get(key, key): key for key in original}
-        return {
-            spellings.get(key, key): original_keys(value, original.get(spellings.get(key, key)), key, renamed=renamed)
-            for key, value in edited.items()
-        }
-    if isinstance(original, list) and isinstance(edited, list) and field in COLLECTION_KEYS:
-        identity = COLLECTION_KEYS[field]
-        previous = {_identity(item[identity], numeric_id=field == "nodes"): item for item in original}
-        if renamed and identity in {"tag", "name"} and renamed[0] in previous and renamed[1] not in previous:
-            previous[renamed[1]] = previous[renamed[0]]
-        return [
-            original_keys(item, previous.get(_identity(item[identity], numeric_id=field == "nodes")), renamed=renamed)
-            for item in edited
-        ]
-    return edited
-
-
 def checked(data: Document, fields: set[str]) -> Document:
     if data.keys() - fields:
         raise EditError("Форма содержит неизвестные поля")
-    # Existing environment bindings may survive the edit; a web form may not create
-    # a new path from an arbitrary process secret to a public subscription.
     if "${{" in json.dumps(data, ensure_ascii=False):
-        raise EditError("Новые ссылки на окружение задаются на сервере")
+        raise EditError("Укажите значение поля вместо ссылки на переменную окружения")
     return data
 
 
 def _identity(value: Any, *, numeric_id: bool = False) -> str:
-    resolved = resolve_env_templates(value)
     if numeric_id:
-        return str(NODE_ID.validate_python(resolved))
-    if not isinstance(resolved, str):
+        return str(NODE_ID.validate_python(value))
+    if not isinstance(value, str):
         raise EditError("Проверьте идентификатор записи")
-    return resolved.strip()
+    return value.strip()
 
 
 def pick(rows: list[Document], field: str, key: str | None, *, numeric_id: bool = False) -> Document:
@@ -165,13 +108,13 @@ def update_fields(row: Document, data: Document, model: type[StateModel] | None 
     for field, value in data.items():
         if value is None:
             row.pop(field, None)
-        elif field not in row or resolve_env_templates(row[field]) != value:
+        elif field not in row or row[field] != value:
             row[field] = value
     if model is None or row == previous:
         return
     try:
-        before = model.model_validate(resolve_env_templates(previous))
-        after = model.model_validate(resolve_env_templates(row))
+        before = model.model_validate(previous)
+        after = model.model_validate(row)
     except ValidationError:
         return  # A later operation can complete an intermediate draft record.
     for name, field_info in model.model_fields.items():
@@ -181,21 +124,6 @@ def update_fields(row: Document, data: Document, model: type[StateModel] | None 
                 row[field] = previous[field]
             else:
                 row.pop(field, None)
-
-
-def preserve_unchanged_sections(
-    original: Document, edited: Document, before: ControlPlaneState, after: ControlPlaneState
-) -> Document:
-    if before == after:
-        return original
-    for name, info in ControlPlaneState.model_fields.items():
-        if getattr(before, name) == getattr(after, name):
-            for key in {name, info.alias or name}:
-                if key in original:
-                    edited[key] = original[key]
-                else:
-                    edited.pop(key, None)
-    return edited
 
 
 def rewrite_assignments(raw: Document, removed: set[str], replacement: str | None) -> None:
@@ -241,8 +169,7 @@ def edit_settings(raw: Document, data: Document) -> None:
         patch = normalize_subscription_metadata_patch(patch)
         routing = patch.get("routing")
         if routing is not None and (
-            not isinstance(routing, str)
-            or (routing != resolve_env_templates(profile.get("routing")) and not is_valid_happ_routing(routing))
+            not isinstance(routing, str) or (routing != profile.get("routing") and not is_valid_happ_routing(routing))
         ):
             raise EditError("Укажите ссылку Happ с корректной конфигурацией маршрутизации")
         for field in ("profileWebPageUrl", "supportUrl", "subscriptionUserinfo", "happProviderId"):
@@ -268,6 +195,59 @@ def edit_client(row: Document, data: Document, type_ids: set[str]) -> None:
         update_fields(row, {"subscriptionInbounds": assignments or None}, ClientRecord)
 
 
+def catalog_keys(raw: Document) -> dict[str, set[str]]:
+    return {
+        "client": {row["id"] for row in raw.get("clients", [])},
+        "node": {str(row["id"]) for row in raw.get("nodes", [])},
+        "subscription": set(raw.get("subscriptionTypes", {})),
+        "provider": {row["name"] for row in raw.get("externalSubscriptions", [])},
+        "inbound": {row["tag"] for row in raw.get("externalInbounds", [])}
+        | {entry["tag"] for node in raw.get("nodes", []) for entry in node.get("inbounds", [])},
+    }
+
+
+@dataclass(frozen=True)
+class PlannedOperation:
+    change: ConfigurationOperation
+    client_id: str = ""
+    subscription_id: str = ""
+    historic: Document | None = None
+
+
+def edit_operations(
+    raw: Document, operations: list[PlannedOperation]
+) -> tuple[Document, list[str | None], dict[str, dict[str, str | None]], int | None]:
+    working = raw
+    keys = []
+    restored_from = None
+    origins: dict[str, dict[str, str | None]] = {
+        kind: {name: name for name in names} for kind, names in catalog_keys(raw).items()
+    }
+    for plan in operations:
+        working, key = edit_configuration(
+            working,
+            plan.change,
+            client_id=plan.client_id,
+            subscription_id=plan.subscription_id,
+            historic=plan.historic,
+        )
+        keys.append(key)
+        change = plan.change
+        names_after = catalog_keys(working)
+        if change.kind == "restore" and change.clientId is None:
+            restored_from = change.version
+            origins = {kind: {name: name for name in names} for kind, names in names_after.items()}
+        else:
+            if change.key and key and key != change.key and change.kind in {"inbound", "provider"}:
+                origins[change.kind][key] = origins[change.kind].pop(change.key, None)
+            origins = {kind: {name: origins[kind].get(name) for name in names} for kind, names in names_after.items()}
+    changes = {
+        kind: {name: previous for name, previous in names.items() if name != previous}
+        for kind, names in origins.items()
+    }
+    return working, keys, changes, restored_from
+
+
 def edit_configuration(
     original: Document,
     change: ConfigurationOperation,
@@ -276,13 +256,9 @@ def edit_configuration(
     subscription_id: str,
     historic: Document | None = None,
 ) -> tuple[Document, str | None]:
-    original = normalize_subscription_types(original)
-    historic = normalize_subscription_types(historic) if historic is not None else None
     if change.kind == "restore" and change.clientId is None and historic is not None:
-        return historic, None
-    proposed, key = _edit(canonical(original), change, client_id, subscription_id, canonical(historic))
-    renamed = (change.key, key) if key and change.key and change.key != key else None
-    return original_keys(proposed, original, renamed=renamed), key
+        return deepcopy(historic), None
+    return _edit(deepcopy(original), change, client_id, subscription_id, historic)
 
 
 def _edit(
@@ -316,7 +292,7 @@ def _edit(
             if existing is not None:
                 updated = existing.copy()
                 edit_client(updated, data, type_ids)
-                if updated == existing and ClientRecord.model_validate(resolve_env_templates(existing)).sub_id:
+                if updated == existing and ClientRecord.model_validate(existing).sub_id:
                     return raw, client_id
                 raise EditConflictError("Клиент с этим ID уже существует")
             row: Document = {"id": client_id, "subId": subscription_id}
@@ -375,7 +351,7 @@ def _edit(
         next_name = _identity(provider.get("name", "")) if kind == "provider" else None
         external = raw.get("externalInbounds", [])
         for entry in external.copy():
-            uri = resolve_env_templates(entry["uri"])
+            uri = entry["uri"]
             ref = parse_external_subscription_ref(uri)
             if ref and key and ref.name == key:
                 if kind == "delete-provider":
@@ -490,9 +466,8 @@ COLLECTION_KEYS = {
 
 
 def differences(old: Document, new: Document) -> list[Difference]:
-    left, right = canonical(normalize_subscription_types(old)), canonical(normalize_subscription_types(new))
-    changed = _differences(left, right)
-    before, after = list(left["subscriptionTypes"]), list(right["subscriptionTypes"])
+    changed = _differences(old, new)
+    before, after = list(old.get("subscriptionTypes", {})), list(new.get("subscriptionTypes", {}))
     if before != after and set(before) == set(after):
         changed.append(Difference(("subscriptionTypes",), before, after))
     return changed
@@ -522,7 +497,7 @@ def _differences(old: Any, new: Any, path: tuple[str, ...] = ()) -> list[Differe
     return [Difference(path, old, new)]
 
 
-def effective(state: ControlPlaneState) -> dict[str, dict[str, list[str]]]:
+def effective(state: ControlPlaneState | AdminConfiguration) -> dict[str, dict[str, list[str]]]:
     return {
         c.id: {type_id: effective_inbound_tags(state, c, type_id) for type_id in state.subscription_types}
         for c in state.clients

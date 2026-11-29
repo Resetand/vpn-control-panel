@@ -1,39 +1,72 @@
-# Relational configuration model
+# Схема конфигурации в SQLite
 
-Design note for a possible future migration. The running service uses the [file revision store](runtime-stack.md). Independent subscription types are implemented by the file store. The proposed SQL tables below preserve those semantics.
+Панель, бот и сервис выдачи читают текущую конфигурацию из `data/control-plane.db`. Каждая публикация сохраняет полный снимок десяти таблиц в той же транзакции, что и рабочие строки.
 
-## Revisions and identity
+[Интерактивная схема с подсветкой связей](diagrams/sqlite-schema.html), [Одностраничный PDF](diagrams/sqlite-schema.pdf)
 
-One save across the admin panel publishes one configuration revision. In a relational implementation each revision would contain a complete set of configuration rows. Readers would pin the latest committed revision for the duration of a request. Keeping full revisions makes a historical lookup or restore use the same queries as a current read. It also means a one-field edit copies the configuration rows. Measure storage growth and write latency against the number of clients and the frequency of bot registrations before adopting this design.
+Определения таблиц и ограничений находятся в [схеме конфигурации](../src/vpn_control_plane/data/schema.sql), [схеме журнала](../src/vpn_control_plane/data/journal.sql), [схеме кэша](../src/vpn_control_plane/external_subscriptions/cache_schema.sql) и [хранилище сессий](../src/vpn_control_plane/http/admin_auth.py).
 
-| Table | Responsibility |
+![Таблицы конфигурации VPN, внешние ключи, история, кэш фидов и сессии](diagrams/sqlite-schema.svg)
+
+## Границы хранения
+
+| Данные | Таблицы | Что происходит при восстановлении версии |
+| --- | --- | --- |
+| Профили, клиенты и назначения | `subscription`, `client`, `client_subscription_key`, `inbound_list`, `inbound_list_item` | Восстанавливаются профиль, ключи доступа, состав и порядок подключений |
+| Каталог и источники | `inbound`, `node_inbound`, `external_inbound`, `node`, `subscription_feed` | Восстанавливаются подключения, настройки узлов и правила выбора из фидов |
+| Доступ сервисов | `service_settings` | Откат ревизии VPN сохраняет действующие токены сервисов и соль ссылок |
+| История и применение | `config_revision`, `config_revision_change`, `config_apply_attempt`, `config_apply_result` | Появляется новая ревизия со ссылкой на исходную. Попытки применения сохраняют собственную историю |
+| Кэш внешних фидов | `subscription_feed_cache`, `subscription_feed_entry` | Для восстановленного источника используется кэш с тем же UUID и отпечатком URL и фильтра |
+| Вход в панель | `admin_credential`, `admin_session` в `admin-sessions.sqlite3` | Сессии продолжают жить по правилам авторизации в отдельной базе |
+
+### Идентификаторы и каталог
+
+У клиента, подписки, узла, фида, подключения и списка есть стабильный UUID. Поле `node.public_id` сохраняет числовой ID узла в API. Короткий `tag` остается уникальным кодом подключения для мониторинга. Назначения ссылаются на `inbound.id`, поэтому переименование тега сохраняет списки и позиции. Отображаемое имя `inbound.label` также уникально, по нему мониторинг сопоставляет измерения.
+
+Строка `inbound` содержит общие поля и имеет ровно один подтип с тем же первичным ключом. Подтип `node_inbound` хранит ссылку на узел, номер входа в 3x-ui и необязательный резервный клиент. У `external_inbound` источник задается одним из двух способов. Сохранение проверяет единственность подтипа в общей транзакции. Представление `v_inbound` объединяет каталог для чтения.
+
+| Источник внешнего подключения | Поля `external_inbound` | Что получит клиент после обновления фида |
+| --- | --- | --- |
+| Фиксированная ссылка | `static_uri_ciphertext` | Сохраненный URI |
+| Запись из фида | `feed_id`, `selector_kind`, `selector` | Актуальный URI первого совпадения по точному `slug` или по regex. При отсутствии совпадений пропускается только это подключение |
+
+`CHECK` допускает ровно один из двух наборов полей. Запись кэша имеет составной ключ `(feed_id, source_fingerprint, position)` и ссылается на загрузку по паре `(feed_id, source_fingerprint)`. Строка загрузки может пережить удаление фида из текущей конфигурации. Это позволяет использовать ее после восстановления ревизии. Успешная загрузка атомарно заменяет записи для этой пары, в том числе на пустой набор. При ошибке действует прежний набор с подходящим отпечатком. Порядок задает `position`.
+
+### Клиент, подписка и списки
+
+`client.xui_email` сохраняет идентификатор клиента на панелях 3x-ui. Необязательный `telegram_id` уникален. По нему бот находит подписку владельца, а 3x-ui получает это же число в поле `tgId`. Импортер восстанавливает привязку из старого числового идентификатора, если она однозначна.
+
+У строки `client_subscription_key` может быть несколько ролей. Например, без соли публичный и действующий ключи обычно совпадают. `fingerprint` хранит HMAC предъявляемого ключа и уникален во всех ролях. Частичные индексы допускают у клиента по одной строке для каждой роли `is_current`, `is_legacy` и `is_public`. Явные `subId` и `legacySubId` хранятся зашифрованными. Для старого клиента без отдельного `subId` действующим ключом остается `xui_email`. Один идентификатор клиента работает для URL всех типов.
+
+`subscription` описывает тип подписки. Стабильный `code` участвует в публичных URL, `display_order` задает порядок в панели. У каждого типа свой профиль выдачи и настройки Happ. Тип `default` обязателен. Подписка с пустым маршрутом выдается без правил маршрутизации.
+
+У подписки ровно один общий `inbound_list` с `client_id IS NULL`. Он создается вместе с подпиской. У клиента может быть один персональный список на тип подписки. Общий список защищает частичный уникальный индекс по `subscription_id` для строк с `client_id IS NULL`. Для персонального действует `UNIQUE(subscription_id, client_id)`.
+
+| Состояние персонального списка | Выдача |
 | --- | --- |
-| `config_revision` | Revision number, timestamp, actor, description and optional `restored_from`. |
-| `node` | A 3x-ui endpoint, credentials or credential reference and node-wide fallback client. |
-| `subscription_provider` | Upstream feed URL, refresh interval and entry filter. |
-| `inbound` | A stable connection ID, unique tag and label, declared critical/outage flags, and exactly one source. |
-| `client` | The existing client ID used by 3x-ui, comment and Telegram identity. |
-| `client_subscription_key` | The client's canonical subscription ID and any accepted legacy ID. Both types of public URL can use the same identity. |
-| `subscription_type` | Stable type key such as `default` or `abroad`, display name and the full delivery profile, including the announcement, title, support, refresh interval and optional Happ routing. Each type owns its settings. |
-| `assignment_list` | One ordered list for a given subscription type, owned by the service or by a particular client. |
-| `assignment_item` | A connection's position in a list. |
+| Строка списка отсутствует | Актуальный общий список этой подписки |
+| Список содержит позиции | Только выбранные подключения в заданном порядке |
+| Список существует и пуст | Пустая подписка |
 
-An entity's ID remains stable across revisions and name changes. Its stored key includes the revision, e.g. `(revision_id, inbound_id)`. References include that same revision, including assignment references to the list and connection. A tag can be renamed or its source replaced while client assignments retain their IDs and positions.
+Ключ позиции состоит из `list_id` и `inbound_id`. Пара `(list_id, position)` также уникальна. Для настройки 3x-ui сервис вычисляет объединение управляемых входов по всем подпискам клиента.
 
-The three connection sources currently need few fields. A row-level constraint can enforce the permitted combinations: a 3x-ui source has a node reference and remote inbound ID with an optional fallback client, a static source has a URI, and a provider source has a provider reference and a selector (exact slug or regex). Provider entries are discovered at runtime. A valid configured selector can temporarily have no matching entry.
+## Секреты и резервная копия
 
-## Independent subscription types
+В рабочей базе зашифрованы токены и пути панелей, явные ключи подписок, URL фидов, фиксированные URI и URI кэша. В профиле выдачи защищены URL профиля и поддержки, данные об использовании и маршрут. `service_settings` отдельно хранит зашифрованные токен Telegram и соль публичных ссылок, отпечаток токена HTTP-бэкапа и проверочный отпечаток ключа БД. Публичные URL сохраняют прежнюю формулу.
 
-`default` is the type initially displayed in the admin UI. There is no parent type. Each configured type has its own explicit service-wide list, which may be empty. For a client, a missing personal list selects that type's service-wide list. A personal list with zero items explicitly delivers zero connections. A missing type is an unknown subscription type.
+При переносе JSON импортер один раз разрешает ссылки на переменные окружения. Ключ `VPN_STORAGE_KEY` хранится отдельно от файла БД.
 
-Within a revision, enforce one global list per type and at most one personal list per client and type. In SQLite, the global uniqueness rule needs a unique index for rows where `client_id IS NULL`. Enforce uniqueness of both connection and position within a list. Provisioning computes the union of managed inbounds needed by a client's types; ordering belongs to each individual subscription.
+HTTP `/backup` и `make backup-data` выдают согласованную копию основной БД через SQLite Online Backup API. В копию входят история, кэш и сервисные настройки. Telegram и периодический отчет включают ту же БД в архив, зашифрованный `age`. Для восстановления потребуются ключ БД и материалы для расшифрования архива. При потере узла для ранее выданных VPN-подключений требуется также база 3x-ui.
 
-The legacy file format(../src/vpn_control_plane/data/models.py) fell back from the global Abroad list to the global regular list when the former is absent. When converting an existing configuration, materialize that effective list once for Abroad. Keep explicit empty lists and personal overrides. The legacy delivery code also derived Abroad's title and Happ routing. Capture the existing effective values when moving these fields to type settings. Future edits then affect only their owner. Apply the same conversion when old revisions are read for comparison or restore, keeping the original snapshots intact.
+## Публикация и восстановление
 
-## Save, restore and migration
+1. Панель отправляет единый черновик с базовой версией. Если за это время бот или другой автор изменил конфигурацию, независимые правки объединяются. Конфликт полей или изменение затрагиваемых назначений возвращается автору до записи.
+2. Все пути записи, включая бот и импорт, публикуют изменения в одной транзакции с `config_revision`. `snapshot_ciphertext` хранит зашифрованный JSON десяти таблиц конфигурации с UUID, порядком и защищенными значениями секретов. Версия схемы задается через `PRAGMA user_version`, формат снимка через `snapshot_format`. Текущее значение обоих полей равно `1`. Для фильтрации истории `config_revision_change` хранит отпечатки ID клиентов и тегов подключений. Сохранение без изменений и повтор уже примененного патча оставляют текущую версию.
+3. При необходимости применения в той же транзакции регистрируется попытка. Обращения к 3x-ui и провайдерам начинаются после коммита. Попытка начинается со статуса `unverified`. После завершения она получает статус `complete` или `partial`, а результат по каждой цели сохраняется в `config_apply_result.result_json`. Повторная синхронизация добавляет попытку к той же ревизии.
+4. Полное восстановление создает новую ревизию с `restored_from`. Предпросмотр показывает клиентов, у которых изменятся ключи или доступ к выдаче. Значения ключей скрыты. Для точечного восстановления клиента берутся его комментарий и назначения. Сервис проверяет их по текущему каталогу и сохраняет действующие ключи клиента.
 
-The panel and bot use one transaction boundary. Compare the draft's base revision with the current revision, merge disjoint changes, validate relationships and publish one complete revision. Conflicting edits return the affected fields. No-op saves and idempotent retries keep the current revision. A full restore publishes a new revision from the selected snapshot. A single-client restore checks historical assignments against the current catalog and preserves unrelated clients.
+## Перед переносом существующих данных
 
-Node application attempts refer to a committed revision and record their own results. Retrying a failed application does not publish a new revision. Session expiry and revocation, resolved provider entries and monitoring observations have their own lifecycles.
-
-Before any SQL migration, compare the old and new effective assignments, ordering, public URLs and delivery settings for every client and type, including legacy URLs. Preserve the existing public token derivation and migrate stored environment references without persisting their resolved secrets. Inventory references in IDs or tags before assigning relational keys. Preserve existing revision numbers and verify scoped and full restore against the imported history.
+- Проверить отчет пробного импорта. Импортер сохраняет номера ревизий, результаты применения, профили и списки, включая явные пустые назначения. Он воспроизводимо присваивает UUID и сообщает о неоднозначных переименованиях с номером ревизии.
+- Сверить для каждого клиента и типа состав и порядок выдачи, профиль, маршрутизацию и набор входов на панелях. Проверить публичные и legacy URL, включая редиректы и вычисление токена из существующего ключа.
+- Проверить полное и точечное восстановление на копии данных, а также рост истории и длительность записи при регистрациях через бот. Каждое изменение конфигурации создает полный снимок.

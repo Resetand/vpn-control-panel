@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
-import tarfile
 from collections.abc import Mapping
 from contextlib import closing
-from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,6 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from storage import seed_store
 from vpn_control_plane.app import create_app
 from vpn_control_plane.config import Settings, build_public_subscription_base_url, normalize_subscription_route
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
@@ -33,7 +31,7 @@ HAPP_ROUTING_RULES = "happ://routing/onadd/eyJOYW1lIjoiUlUgRGlyZWN0In0="
 
 
 def write_json(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value), encoding="utf-8")
+    seed_store(path, cast(dict[str, Any], value))
 
 
 def prepare_store(
@@ -43,17 +41,19 @@ def prepare_store(
     nodes: list[JsonObject] | None = None,
     inbounds: list[JsonObject] | None = None,
     subscription: JsonObject | None = None,
+    token_salt: str | None = None,
 ) -> ControlPlaneStore:
-    write_json(
-        tmp_path / "data.json",
+    seed_store(
+        tmp_path / "control-plane.db",
         build_state(
             clients=clients or [{"id": "123", "comment": "Existing"}],
             nodes=nodes,
             inbounds=inbounds,
             subscription=subscription or {},
         ),
+        token_salt=token_salt,
     )
-    return ControlPlaneStore(tmp_path / "data.json")
+    return ControlPlaneStore(tmp_path / "control-plane.db")
 
 
 def build_state(
@@ -203,7 +203,6 @@ def test_subscription_endpoint_settings_normalize_route_and_derive_public_base_u
             "VPN_SUBSCRIPTION_LEGACY_ROUTES": "sub,/sub/9f3aKx7PqLm2Zr8/",
             "VPN_SUBSCRIPTION_DOMAIN": "resetand.my.id",
             "VPN_SUBSCRIPTION_PORT": "2096",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -343,13 +342,13 @@ async def test_sub_id_resolves_client_and_fetches_links_by_canonical_email(tmp_p
 async def test_hashed_subscription_token_resolves_client_and_becomes_public_url(tmp_path: Path) -> None:
     store = prepare_store(
         tmp_path,
+        token_salt="global-salt",
         clients=[{"id": "123", "comment": "Migrated", "subId": "personal-token", "legacySubId": "123"}],
         inbounds=[{"label": "One", "nodeId": 1, "xuiInboundId": 1}],
     )
     service = SubscriptionService(
         store,
         public_base_url="https://resetand.my.id:2096/s/",
-        token_salt="global-salt",
         node_client_factory=cast(Any, lambda node: FakeXuiClient(node, {DEFAULT_EMAIL: [NODE_1_LINK_ONE]})),
     )
 
@@ -876,13 +875,12 @@ async def test_abroad_subscription_title_extends_base64_encoded_title(tmp_path: 
 def abroad_route_settings(tmp_path: Path) -> Settings:
     return Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/s/",
             "VPN_SUBSCRIPTION_LEGACY_ROUTES": "/sub/,/sub/9f3aKx7PqLm2Zr8/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
             "VPN_SUBSCRIPTION_TOKEN_SALT": "global-salt",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -891,6 +889,7 @@ def abroad_route_settings(tmp_path: Path) -> Settings:
 def abroad_route_client(tmp_path: Path) -> TestClient:
     store = prepare_store(
         tmp_path,
+        token_salt="global-salt",
         clients=[{"id": "123", "comment": "Existing", "subId": "personal-token", "legacySubId": "123"}],
         inbounds=[{"label": "Germany", "uri": "vless://external#Germany"}],
         subscription={"profileTitle": "Family VPN", "routing": HAPP_ROUTING_RULES},
@@ -946,10 +945,9 @@ def test_subscription_route_returns_404_for_unknown_client(tmp_path: Path) -> No
     store = prepare_store(tmp_path, clients=[])
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/legacy-sub/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -969,11 +967,10 @@ def test_subscription_route_returns_html_for_browser_accept(tmp_path: Path) -> N
     )
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/sub/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -1001,17 +998,17 @@ def test_subscription_route_returns_html_for_browser_accept(tmp_path: Path) -> N
 def test_subscription_route_returns_json_for_json_accept(tmp_path: Path) -> None:
     store = prepare_store(
         tmp_path,
+        token_salt="global-salt",
         inbounds=[{"label": "Germany", "uri": "vless://external#Germany"}],
         subscription={"profileTitle": "Family VPN"},
     )
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/s/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
             "VPN_SUBSCRIPTION_TOKEN_SALT": "global-salt",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -1036,6 +1033,7 @@ def test_subscription_route_returns_json_for_json_accept(tmp_path: Path) -> None
 def test_subscription_route_adds_new_url_header_for_legacy_url(tmp_path: Path) -> None:
     store = prepare_store(
         tmp_path,
+        token_salt="global-salt",
         clients=[
             {
                 "id": "123",
@@ -1049,13 +1047,12 @@ def test_subscription_route_adds_new_url_header_for_legacy_url(tmp_path: Path) -
     )
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/s/",
             "VPN_SUBSCRIPTION_LEGACY_ROUTES": "/sub/,/sub/9f3aKx7PqLm2Zr8/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
             "VPN_SUBSCRIPTION_TOKEN_SALT": "global-salt",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -1074,6 +1071,7 @@ def test_subscription_route_adds_new_url_header_for_legacy_url(tmp_path: Path) -
 def test_subscription_route_redirects_html_legacy_url_to_canonical_url(tmp_path: Path) -> None:
     store = prepare_store(
         tmp_path,
+        token_salt="global-salt",
         clients=[
             {
                 "id": "123",
@@ -1086,13 +1084,12 @@ def test_subscription_route_redirects_html_legacy_url_to_canonical_url(tmp_path:
     )
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/s/",
             "VPN_SUBSCRIPTION_LEGACY_ROUTES": "/sub/,/sub/9f3aKx7PqLm2Zr8/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
             "VPN_SUBSCRIPTION_TOKEN_SALT": "global-salt",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -1113,6 +1110,7 @@ def test_subscription_route_redirects_html_legacy_url_to_canonical_url(tmp_path:
 def test_subscription_route_omits_new_url_header_for_canonical_url(tmp_path: Path) -> None:
     store = prepare_store(
         tmp_path,
+        token_salt="global-salt",
         clients=[
             {
                 "id": "123",
@@ -1126,13 +1124,12 @@ def test_subscription_route_omits_new_url_header_for_canonical_url(tmp_path: Pat
     )
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/s/",
             "VPN_SUBSCRIPTION_LEGACY_ROUTES": "/sub/,/sub/9f3aKx7PqLm2Zr8/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
             "VPN_SUBSCRIPTION_TOKEN_SALT": "global-salt",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -1154,12 +1151,11 @@ def test_subscription_route_does_not_treat_primary_sub_route_as_legacy(tmp_path:
     )
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/sub/",
             "VPN_SUBSCRIPTION_LEGACY_ROUTES": "/sub/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -1179,11 +1175,10 @@ def test_subscription_route_keeps_legacy_base64_for_wildcard_accept(tmp_path: Pa
     )
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_ROUTE": "/sub/",
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
             "VPN_SUBSCRIPTION_PORT": "443",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
         }
     )
@@ -1201,11 +1196,9 @@ def test_create_app_exposes_health_after_configuration_and_state_load(tmp_path: 
     prepare_store(tmp_path)
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
-            "BACKUP_HTTP_TOKEN": None,
         }
     )
 
@@ -1218,28 +1211,25 @@ def test_create_app_exposes_health_after_configuration_and_state_load(tmp_path: 
 def test_create_app_fails_before_serving_when_required_state_is_missing(tmp_path: Path) -> None:
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
-            "BACKUP_HTTP_TOKEN": None,
         }
     )
 
-    with pytest.raises(ValueError, match="required data file is missing"):
+    with pytest.raises(ValueError, match="unable to open database file"):
         create_app(settings, start_telegram=False)
 
 
-def test_backup_endpoint_requires_token_and_returns_control_plane_json_archive(tmp_path: Path) -> None:
-    prepare_store(tmp_path, subscription={"announce": "Maintenance"})
-    write_json(tmp_path / "runtime-cache.json", {"ignored": True})
+def test_backup_endpoint_requires_token_and_returns_full_database(tmp_path: Path) -> None:
+    source = prepare_store(tmp_path, subscription={"announce": "Maintenance"})
+    source.set_service_credentials(telegram_token=None, backup_token="backup-secret")
+    source.update_subscription("announce", "Later", actor="operator", description="Edit")
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
-            "BACKUP_HTTP_TOKEN": "backup-secret",
         }
     )
     client = TestClient(create_app(settings, start_telegram=False))
@@ -1251,24 +1241,24 @@ def test_backup_endpoint_requires_token_and_returns_control_plane_json_archive(t
     assert missing_token.status_code == 401
     assert invalid_token.status_code == 401
     assert response.status_code == 200
-    assert response.headers["content-type"] == "application/gzip"
-    assert response.headers["content-disposition"] == 'attachment; filename="vpn-control-plane-data.tar.gz"'
-    with tarfile.open(fileobj=BytesIO(response.content), mode="r:gz") as archive:
-        assert sorted(archive.getnames()) == ["data.json"]
-        data_file = archive.extractfile("data.json")
-        assert data_file is not None
-        assert json.loads(data_file.read().decode("utf-8"))["subscription"] == {"announce": "Maintenance"}
+    assert response.headers["content-type"] == "application/vnd.sqlite3"
+    assert response.headers["content-disposition"] == 'attachment; filename="vpn-control-plane.db"'
+    copy = tmp_path / "download.db"
+    copy.write_bytes(response.content)
+    restored = ControlPlaneStore(copy)
+    restored.verify_backup()
+    assert restored.snapshot() == source.snapshot()
+    assert restored.read_revision(1) == source.read_revision(1)
+    assert restored.authorize_backup("backup-secret")
 
 
 def test_backup_endpoint_is_disabled_without_configured_token(tmp_path: Path) -> None:
     prepare_store(tmp_path)
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": str(tmp_path / "data.json"),
+            "VPN_DATA_FILE": str(tmp_path / "control-plane.db"),
             "VPN_SUBSCRIPTION_DOMAIN": "example.test",
-            "VPN_TELEGRAM_BOT_TOKEN": "token",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
-            "BACKUP_HTTP_TOKEN": None,
         }
     )
 
@@ -1298,11 +1288,10 @@ def test_admin_keeps_subscription_routes_and_uses_free_prefix(
     monkeypatch.setattr("vpn_control_plane.app.__file__", str(tmp_path / "app.py"))
     settings = Settings.model_validate(
         {
-            "VPN_DATA_FILE": tmp_path / "data.json",
+            "VPN_DATA_FILE": tmp_path / "control-plane.db",
             "VPN_SUBSCRIPTION_ROUTE": route,
             "VPN_SUBSCRIPTION_LEGACY_ROUTES": legacy_routes,
             "VPN_SUBSCRIPTION_TOKEN_SALT": "",
-            "VPN_TELEGRAM_BOT_TOKEN": "1:fixture",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
             "VPN_ADMIN_PASSWORD_HASH": PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1).hash("fixture"),
         }
@@ -1382,7 +1371,7 @@ async def test_static_amneziawg_uri_preserves_opaque_payload(tmp_path: Path) -> 
 
 
 def test_configured_subscription_types_keep_their_delivery_and_canonical_urls(tmp_path: Path) -> None:
-    path = tmp_path / "data.json"
+    path = tmp_path / "control-plane.db"
     raw: JsonObject = {
         "clients": [
             {"id": "phone", "subId": "secret-id", "legacySubId": "old-phone", "subscriptionInbounds": {"abroad": []}}
@@ -1408,7 +1397,7 @@ def test_configured_subscription_types_keep_their_delivery_and_canonical_urls(tm
             profileUpdateInterval=interval,
             happProviderId=f"provider-{kind}",
         )
-    write_json(path, raw)
+    seed_store(path, raw, token_salt="global-salt")
     settings = abroad_route_settings(tmp_path)
     app = FastAPI()
     app.include_router(create_router(settings, ControlPlaneStore(path)))

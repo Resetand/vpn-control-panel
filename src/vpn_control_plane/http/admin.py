@@ -4,7 +4,6 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -18,21 +17,21 @@ from vpn_control_plane.admin.configuration import (
     Document,
     EditConflictError,
     EditError,
+    PlannedOperation,
     affected_clients,
     assignment_effects,
-    canonical,
     checked,
     differences,
-    edit_configuration,
+    edit_operations,
     effective,
     fields_from,
     pick,
-    preserve_unchanged_sections,
     update_fields,
 )
 from vpn_control_plane.config import Settings
-from vpn_control_plane.data.configuration import resolve_env_templates
+from vpn_control_plane.data.configuration import same_configuration
 from vpn_control_plane.data.models import (
+    AdminConfiguration,
     ControlPlaneState,
     ExternalSubscriptionRecord,
     NodeCatalogInbound,
@@ -41,9 +40,10 @@ from vpn_control_plane.data.models import (
     effective_inbound_tags,
     parse_external_subscription_ref,
 )
+from vpn_control_plane.data.relational import AdminScreen
 from vpn_control_plane.data.revisions import ConfigurationRevision
-from vpn_control_plane.data.store import ControlPlaneStore, RevisionConflictError
-from vpn_control_plane.data.subscription_types import DEFAULT_SUBSCRIPTION_TYPE, normalize_subscription_types
+from vpn_control_plane.data.store import ControlPlaneStore, RevisionConflictError, StateValidationError
+from vpn_control_plane.data.subscription_types import DEFAULT_SUBSCRIPTION_TYPE
 from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, match_reference
 from vpn_control_plane.external_subscriptions.service import ExternalSubscriptionService
 from vpn_control_plane.http.admin_auth import AdminAuth
@@ -87,14 +87,6 @@ class DiscoveryRequest(BaseModel):
     draft: ConfigurationDraft | None = None
 
 
-@dataclass(frozen=True)
-class PlannedOperation:
-    change: ConfigurationOperation
-    client_id: str = ""
-    subscription_id: str = ""
-    historic: Document | None = None
-
-
 @dataclass
 class ConfigurationEdit:
     raw: Document
@@ -102,9 +94,11 @@ class ConfigurationEdit:
     changes: list[Difference]
     affected: list[Document]
     keys: list[str | None]
+    origins: dict[str, dict[str, str | None]]
+    restored_from: int | None = None
 
 
-def public_config(state: ControlPlaneState) -> Document:
+def public_config(state: ControlPlaneState | AdminConfiguration) -> Document:
     config = state.model_dump(mode="json", by_alias=True, exclude_none=True)
     for client in config["clients"]:
         client.pop("subId", None)
@@ -114,8 +108,8 @@ def public_config(state: ControlPlaneState) -> Document:
     for provider in config["externalSubscriptions"]:
         provider.pop("url", None)
     for entry in config["externalInbounds"]:
-        if not entry["uri"].startswith("@"):
-            del entry["uri"]
+        if not entry.get("uri", "").startswith("@"):
+            entry.pop("uri", None)
     return config
 
 
@@ -126,31 +120,39 @@ def make_admin_router(
     auth = AdminAuth(settings)
     router.include_router(auth.router)
     api = APIRouter(prefix=f"{settings.admin_prefix}/api", dependencies=[Depends(auth.require_session)])
-    cache = ResolvedInboundsStore(settings.external_subscriptions_resolved_path)
+    cache = ResolvedInboundsStore(store)
     apply_lock = asyncio.Lock()
 
-    def configuration_view(revision: int, state: ControlPlaneState, published: ControlPlaneState) -> Document:
-        resolved = cache.load(state.external_subscriptions)
+    def configuration_view(
+        revision: int,
+        state: ControlPlaneState | AdminConfiguration,
+        published: ControlPlaneState | AdminConfiguration,
+        *,
+        include_links: bool = True,
+    ) -> Document:
+        resolved = cache.load_labels(state.external_subscriptions)
         available = {
-            p.name: [r.model_dump(by_alias=True, exclude={"uri"}) for r in resolved.get(p.name, [])]
+            p.name: [r.model_dump(by_alias=True) for r in resolved.get(p.name, [])]
             for p in state.external_subscriptions
         }
         matches = {}
         for entry in state.external_inbounds:
-            ref = parse_external_subscription_ref(entry.uri)
+            ref = parse_external_subscription_ref(entry.uri or "")
             if ref is not None:
                 match = match_reference(ref, resolved.get(ref.name, []))
                 matches[entry.tag] = {"label": match.label, "slug": match.slug} if match else None
-        clients = {client.id for client in state.clients}
-        links = {
-            c.id: {
-                type_id: subscriptions.public_url_for_client(c, type_id)
-                for type_id in state.subscription_types
-                if type_id in published.subscription_types
+        links = {}
+        if include_links:
+            clients = {client.id for client in state.clients}
+            links = {
+                c.id: {
+                    type_id: subscriptions.public_url_for_client(c, type_id)
+                    for type_id in state.subscription_types
+                    if type_id in published.subscription_types
+                }
+                for c in published.clients
+                if c.id in clients
             }
-            for c in published.clients
-            if c.id in clients
-        }
         return {
             "revision": revision,
             "config": public_config(state),
@@ -164,22 +166,27 @@ def make_admin_router(
         report = store.read_application(revision.id)
         if report is not None:
             return report
-        # Only a panel save schedules an apply as part of publishing the revision.
-        return {"status": "unverified" if revision.actor == OWNER else "not_requested", "results": []}
+        return {"status": "not_requested", "results": []}
 
-    def published_configuration() -> Document:
-        snapshot = store.snapshot()
-        state = store.validate_raw(snapshot.raw)
+    def published_configuration(screen: AdminScreen | None, client_id: str | None, tag: str | None) -> Document:
+        state: ControlPlaneState | AdminConfiguration
+        if screen is None:
+            snapshot = store.snapshot()
+            revision, state = snapshot.revision, store.validate_raw(snapshot.raw)
+        else:
+            revision, state = store.admin_configuration(screen, client_id=client_id, tag=tag)
         return {
-            **configuration_view(snapshot.revision.id, state, state),
-            "application": application_report(snapshot.revision),
+            **configuration_view(revision.id, state, state, include_links=screen in (None, "client")),
+            "application": application_report(revision),
         }
 
     @api.get("/state")
-    async def read_configuration() -> Document:
+    async def read_configuration(
+        screen: AdminScreen | None = None, clientId: str | None = None, tag: str | None = None
+    ) -> Document:
         # An in-flight save or retry can still be writing its result.
         async with apply_lock:
-            return await asyncio.to_thread(published_configuration)
+            return await asyncio.to_thread(published_configuration, screen, clientId, tag)
 
     async def apply_configuration(before: ControlPlaneState | None, after: ControlPlaneState) -> list[Document]:
         sources = {p.name: p for p in before.external_subscriptions} if before else {}
@@ -212,7 +219,9 @@ def make_admin_router(
                 )
         return results
 
-    async def apply_revision(revision: int, before: ControlPlaneState | None, after: ControlPlaneState) -> Document:
+    async def apply_revision(
+        revision: int, attempt: int, before: ControlPlaneState | None, after: ControlPlaneState
+    ) -> Document:
         try:
             results = await apply_configuration(before, after)
         except Exception:
@@ -222,8 +231,8 @@ def make_admin_router(
         status = "complete" if all(item["ok"] for item in results) else "partial"
         report = {"status": status, "results": results}
         try:
-            await asyncio.to_thread(store.write_application, revision, report)
-        except OSError:
+            await asyncio.to_thread(store.finish_application, attempt, report)
+        except (OSError, StateValidationError):
             logger.exception("Could not persist application result for revision %d", revision)
             report = {
                 "status": "partial",
@@ -264,48 +273,48 @@ def make_admin_router(
             )
             operations.append(PlannedOperation(change, client_id, subscription_id, historic.raw if historic else None))
 
-        def project(raw: Document, original: ControlPlaneState) -> ConfigurationEdit:
-            baseline = normalize_subscription_types(raw)
-            working = baseline
-            keys = []
-            for plan in operations:
-                working, key = edit_configuration(
-                    working,
-                    plan.change,
-                    client_id=plan.client_id,
-                    subscription_id=plan.subscription_id,
-                    historic=plan.historic,
-                )
-                keys.append(key)
+        def project(raw: Document, original: ControlPlaneState, base_revision: int) -> ConfigurationEdit:
+            working, keys, origins, restored_from = edit_operations(raw, operations)
             state = store.validate_raw(working)
-            if all(plan.change.kind != "restore" for plan in operations):
-                working = preserve_unchanged_sections(baseline, working, original, state)
-            changes = differences(baseline, working)
+            working = state.model_dump(mode="json", by_alias=True, exclude_none=True)
+            changes = differences(raw, working)
+            if (
+                not changes
+                and restored_from is not None
+                and not store.same_revision_identities(base_revision, restored_from)
+            ):
+                changes.append(Difference(("Идентификаторы объектов",), "Текущие", f"Из версии {restored_from}"))
             return ConfigurationEdit(
-                working if changes else raw, state, changes, affected_clients(original, state), keys
+                working if changes else raw,
+                state,
+                changes,
+                affected_clients(original, state),
+                keys,
+                origins,
+                restored_from,
             )
 
         try:
             if snap.revision.id == draft.revision:
-                return snap.revision.id, current, project(snap.raw, current)
+                return snap.revision.id, current, project(snap.raw, current, snap.revision.id)
             base = store.read_revision(draft.revision)
             if base is None:
                 raise HTTPException(409, "Конфигурация изменилась. Проверьте обновлённые данные.")
             original = store.validate_raw(base.raw)
-            wanted = project(base.raw, original)
-            unchanged = ConfigurationEdit(snap.raw, current, [], [], wanted.keys)
-            if not wanted.changes:
-                return snap.revision.id, current, unchanged
-            full_restore = any(plan.change.kind == "restore" and plan.change.clientId is None for plan in operations)
+            wanted = project(base.raw, original, base.revision.id)
+            unchanged = ConfigurationEdit(snap.raw, current, [], [], wanted.keys, {})
             concurrent = {item.path: item for item in differences(base.raw, snap.raw)}
-            if (not full_restore or len(concurrent) == len(wanted.changes)) and all(
-                concurrent.get(item.path) == item for item in wanted.changes
-            ):
-                return snap.revision.id, current, unchanged
-            if full_restore:
+            if wanted.restored_from is not None:
+                if same_configuration(wanted.raw, snap.raw) and (
+                    snap.revision.restored_from == wanted.restored_from
+                    or store.same_revision_identities(snap.revision.id, wanted.restored_from)
+                ):
+                    return snap.revision.id, current, unchanged
                 raise HTTPException(409, "Конфигурация изменилась. Проверьте восстановление заново.")
+            if not wanted.changes or all(concurrent.get(item.path) == item for item in wanted.changes):
+                return snap.revision.id, current, unchanged
             try:
-                latest = project(snap.raw, current)
+                latest = project(snap.raw, current, snap.revision.id)
             except (ValueError, TypeError, KeyError):
                 raise HTTPException(409, "Данные изменились после открытия формы.") from None
             if latest.changes != wanted.changes or assignment_effects(current, latest.state) != assignment_effects(
@@ -334,7 +343,14 @@ def make_admin_router(
                     description += " · " + key
             try:
                 saved = await asyncio.to_thread(
-                    store.commit, proposed.raw, expected_revision=revision, actor=OWNER, description=description
+                    store.commit,
+                    proposed.raw,
+                    expected_revision=revision,
+                    actor=OWNER,
+                    description=description,
+                    apply=True,
+                    restored_from=proposed.restored_from,
+                    renames=proposed.origins,
                 )
             except RevisionConflictError:
                 raise HTTPException(409, "Конфигурация изменилась. Обновите предпросмотр.") from None
@@ -345,7 +361,8 @@ def make_admin_router(
                 previous_report = await asyncio.to_thread(store.read_application, revision)
                 confirmed = previous_report is not None and previous_report["status"] == "complete"
                 needs_full_apply = not confirmed and (before.nodes or before.external_subscriptions)
-                report = await apply_revision(saved.id, None if needs_full_apply else before, proposed.state)
+                attempt = await asyncio.to_thread(store.publication_attempt, saved.id)
+                report = await apply_revision(saved.id, attempt, None if needs_full_apply else before, proposed.state)
             return {
                 "revision": saved.id,
                 "key": key,
@@ -355,14 +372,22 @@ def make_admin_router(
             }
 
     @api.post("/draft/preview")
-    def preview_draft(draft: ConfigurationDraft) -> Document:
+    def preview_draft(draft: ConfigurationDraft, scoped: bool = False) -> Document:
         revision, published, proposed = prepare_draft(draft)
-        return {
-            **configuration_view(revision, proposed.state, published),
+        result = {
+            **configuration_view(revision, proposed.state, published, include_links=not scoped),
             "changes": [item.public() for item in proposed.changes],
             "affected": proposed.affected,
             "keys": proposed.keys,
         }
+        if scoped:
+            result["previousNames"] = {
+                tag: entry.inbound.label for tag, entry in build_inbound_catalog(published).items()
+            }
+            result["previousTypeLabels"] = {
+                code: profile.label for code, profile in published.subscription_types.items()
+            }
+        return result
 
     @api.post("/draft/commit")
     async def save_draft(draft: ConfigurationDraft) -> Document:
@@ -408,8 +433,8 @@ def make_admin_router(
                     ],
                 }
             # A restart during the retry must not expose an earlier successful receipt.
-            await asyncio.to_thread(store.write_application, snap.revision.id, {"status": "unverified", "results": []})
-            report = await apply_revision(snap.revision.id, None, store.validate_raw(snap.raw))
+            attempt = await asyncio.to_thread(store.begin_application, snap.revision.id)
+            report = await apply_revision(snap.revision.id, attempt, None, store.validate_raw(snap.raw))
             return {
                 "revision": snap.revision.id,
                 "application": report["results"],
@@ -430,7 +455,13 @@ def make_admin_router(
         )
         return {
             "items": [
-                {"revision": v.id, "actor": v.actor, "description": v.description, "createdAt": v.created_at}
+                {
+                    "revision": v.id,
+                    "actor": v.actor,
+                    "description": v.description,
+                    "createdAt": v.created_at,
+                    "restoredFrom": v.restored_from,
+                }
                 for v in revisions[:limit]
             ],
             "nextBefore": revisions[limit - 1].id if len(revisions) > limit else None,
@@ -445,19 +476,19 @@ def make_admin_router(
         before = prior.raw if prior else {}
         type_labels = {}
         for raw in (before, version.raw):
-            for type_id, profile in canonical(normalize_subscription_types(raw))["subscriptionTypes"].items():
+            for type_id, profile in raw.get("subscriptionTypes", {}).items():
                 try:
-                    type_labels[type_id] = resolve_env_templates(profile["label"])
+                    type_labels[type_id] = profile["label"]
                 except (KeyError, ValueError):
                     type_labels[type_id] = type_id
         return {"changes": [d.public() for d in differences(before, version.raw)], "typeLabels": type_labels}
 
     @api.get("/clients/{client_id:path}/delivery")
     async def check_client_subscription(client_id: str, typeId: str = DEFAULT_SUBSCRIPTION_TYPE) -> Document:
-        state = await asyncio.to_thread(store.load_state)
-        record = next((c for c in state.clients if c.id == client_id), None)
-        if record is None:
+        selection = await asyncio.to_thread(store.client_subscription, client_id, typeId)
+        if selection is None:
             raise HTTPException(404, "Клиент отсутствует")
+        state, record = selection
         if typeId not in state.subscription_types:
             raise HTTPException(404, "Тип подписки отсутствует")
         catalog = build_inbound_catalog(state)
@@ -486,10 +517,10 @@ def make_admin_router(
             key_field = "id" if collection == "nodes" else "name"
             row: Document = {}
             if request.key is not None:
-                raw = canonical(prepare_draft(request.draft)[2].raw if request.draft else store.snapshot().raw)
+                raw = prepare_draft(request.draft)[2].raw if request.draft else store.snapshot().raw
                 row = dict(pick(raw.get(collection, []), key_field, request.key, numeric_id=collection == "nodes"))
             update_fields(row, checked(data, fields_from(model) - {"inbounds"}))
-            return cast(Document, resolve_env_templates(row))
+            return row
         except (ValueError, TypeError):
             raise HTTPException(422, "Проверьте параметры источника") from None
 

@@ -1,63 +1,140 @@
 from __future__ import annotations
 
 import tarfile
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 
 import vpn_control_plane.backup.secrets as backup_secrets
 from vpn_control_plane.backup import write_encrypted_env_backup
-from vpn_control_plane.backup.data import build_data_backup, restore_data_backup
-from vpn_control_plane.data import ControlPlaneStore, StateValidationError
+from vpn_control_plane.backup.data import restore_data_backup, write_data_backup
+from vpn_control_plane.config import Settings
+from vpn_control_plane.data import ControlPlaneStore
+from vpn_control_plane.data.tokens import public_subscription_token
+from vpn_control_plane.external_subscriptions.cache import ResolvedExternalInbound, ResolvedInboundsStore
 
 
-def test_restoring_data_archive_versions_the_raw_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "data" / "latest.json"
-    monkeypatch.setenv("PROFILE_TITLE", "Resolved title")
-    store = ControlPlaneStore(path)
-    store.restore({"subscription": {"profileTitle": "${{ env.PROFILE_TITLE }}"}})
-    initial = store.snapshot()
-    original = path.read_bytes()
-    assert path.is_symlink()
-    backup = build_data_backup(path)
-    with tarfile.open(fileobj=BytesIO(backup), mode="r:gz") as archive:
-        assert archive.getnames() == ["data.json"]
-        source = archive.extractfile("data.json")
-        assert source is not None
-        assert source.read() == original
+@pytest.fixture
+def storage_key() -> str:
+    return Fernet.generate_key().decode("ascii")
 
-    store.update_subscription("announce", "Changes after backup", actor="Owner", description="Announcement updated")
-    restored = restore_data_backup(store, backup)
-    duplicate = restore_data_backup(store, backup)
+
+def subscription_profile(announce: str) -> dict:
+    return {"subscriptionTypes": {"default": {"label": "Основная", "inboundTags": [], "announce": announce}}}
+
+
+def test_sqlite_backup_restores_history_and_operational_credentials(tmp_path: Path, storage_key: str) -> None:
+    salt = "preexisting-public-salt"
+    store = ControlPlaneStore(tmp_path / "source.db", key=storage_key, token_salt=salt)
+    configuration = {
+        "externalSubscriptions": [
+            {"name": "provider", "url": "https://feed.example.test/s/private", "updateInterval": 60}
+        ],
+        "clients": [{"id": "client-1", "subId": "active-key", "legacySubId": "old-key"}],
+    }
+    first = store.restore({**configuration, **subscription_profile("Initial")})
+    saved = store.restore({**configuration, **subscription_profile("Saved")})
+    cache = ResolvedInboundsStore(store)
+    source = cache.sources()[0]
+    connections = [
+        ResolvedExternalInbound(
+            slug="node", label="Node", uri="vless://test-credential@example.test:443", updated_at="2026-11-30T00:00:00Z"
+        ),
+    ]
+    cache.save(source, connections, refreshed_at=datetime.now(UTC))
+    store.set_service_credentials(telegram_token="telegram-token", backup_token="backup-token")
+    backup = write_data_backup(store, tmp_path / "backup.db")
+    store.restore(subscription_profile("Later"))
+
+    target = tmp_path / "restored.db"
+    settings = Settings(_env_file=None, VPN_DATA_FILE=target, VPN_STORAGE_KEY=storage_key)
+    with backup.open("rb") as stream:
+        assert restore_data_backup(settings, stream, offline=True) is None
+
+    restored = ControlPlaneStore(target, key=storage_key)
+    assert restored.load_state().subscription_types["default"].announce == "Saved"
+    assert {revision.id for revision in restored.list_revisions()} == {first.id, saved.id}
+    assert ResolvedInboundsStore(restored).load([source.subscription]) == {"provider": connections}
+    assert restored.subscription("old-key", "default") is not None
+    assert restored.subscription(public_subscription_token("active-key", salt), "default") is not None
+    assert restored.telegram_token() == "telegram-token"
+    assert restored.authorize_backup("backup-token")
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_restore_requires_explicit_offline_mode_for_a_database_copy(tmp_path: Path, storage_key: str) -> None:
+    source = ControlPlaneStore(tmp_path / "source.db", key=storage_key)
+    source.initialize()
+    backup = write_data_backup(source, tmp_path / "backup.db")
+    settings = Settings(_env_file=None, VPN_DATA_FILE=tmp_path / "restored.db", VPN_STORAGE_KEY=storage_key)
+
+    with backup.open("rb") as stream, pytest.raises(ValueError, match="stop the control plane"):
+        restore_data_backup(settings, stream)
+
+    assert not settings.data_file.exists()
+
+
+def test_wrong_key_leaves_the_existing_database_in_place(tmp_path: Path, storage_key: str) -> None:
+    source = ControlPlaneStore(tmp_path / "source.db", key=Fernet.generate_key().decode("ascii"))
+    source.restore(subscription_profile("From backup"))
+    backup = write_data_backup(source, tmp_path / "backup.db")
+    settings = Settings(_env_file=None, VPN_DATA_FILE=tmp_path / "current.db", VPN_STORAGE_KEY=storage_key)
+    current = ControlPlaneStore(settings.data_file, key=storage_key)
+    revision = current.restore(subscription_profile("Keep"))
+
+    with backup.open("rb") as stream, pytest.raises(ValueError, match="storage key"):
+        restore_data_backup(settings, stream, offline=True)
+
+    assert current.load_state().subscription_types["default"].announce == "Keep"
+    assert current.list_revisions() == [revision]
+
+
+def test_legacy_archive_restore_creates_revision_and_preserves_credentials(tmp_path: Path, storage_key: str) -> None:
+    settings = Settings(_env_file=None, VPN_DATA_FILE=tmp_path / "current.db", VPN_STORAGE_KEY=storage_key)
+    store = ControlPlaneStore(settings.data_file, key=storage_key)
+    initial = store.restore(subscription_profile("Current"))
+    store.set_service_credentials(telegram_token="active-token", backup_token=None)
+    archive_bytes = BytesIO()
+    content = b'{"subscription":{"announce":"Recovered"}}'
+    with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
+        member = tarfile.TarInfo("data.json")
+        member.size = len(content)
+        archive.addfile(member, BytesIO(content))
+
+    restored = restore_data_backup(settings, BytesIO(archive_bytes.getvalue()))
+    duplicate = restore_data_backup(settings, BytesIO(archive_bytes.getvalue()))
 
     assert restored == duplicate
+    assert restored is not None
     assert restored.actor == "Резервная копия"
-    assert store.snapshot().raw == initial.raw
-    assert len(store.list_revisions()) == 3
-
-
-def test_invalid_backup_leaves_current_file_and_history_unchanged(tmp_path: Path) -> None:
-    path = tmp_path / "data" / "latest.json"
-    store = ControlPlaneStore(path)
-    store.restore({"subscription": {"announce": "Current"}})
-    initial = store.snapshot()
-    original = path.read_bytes()
-
-    with pytest.raises(StateValidationError):
-        restore_data_backup(store, b'{"defaultClientInboundTags": ["missing"]}', raw_json=True)
-
-    assert path.read_bytes() == original
-    assert store.list_revisions() == [initial.revision]
-
-
-def test_restore_from_decrypted_json_creates_missing_state(tmp_path: Path) -> None:
-    store = ControlPlaneStore(tmp_path / "data" / "latest.json")
-
-    revision = restore_data_backup(store, b'{"subscription": {"announce": "Recovered"}}', raw_json=True)
-
     assert store.load_state().subscription_types["default"].announce == "Recovered"
+    assert store.telegram_token() == "active-token"
+    assert store.list_revisions() == [restored, initial]
+
+
+def test_restore_legacy_json_can_create_the_first_revision(
+    tmp_path: Path, storage_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VPN_TELEGRAM_BOT_TOKEN", "old-bot-token")
+    monkeypatch.setenv("BACKUP_HTTP_TOKEN", "old-backup-token")
+    settings = Settings(_env_file=None, VPN_DATA_FILE=tmp_path / "new.db", VPN_STORAGE_KEY=storage_key)
+
+    revision = restore_data_backup(settings, BytesIO(b'{"subscription":{"announce":"First"}}'))
+
+    store = ControlPlaneStore.from_settings(settings)
+    assert store.load_state().subscription_types["default"].announce == "First"
     assert store.list_revisions() == [revision]
+    assert store.telegram_token() == "old-bot-token"
+    assert store.authorize_backup("old-backup-token")
+
+    store.set_service_credentials(telegram_token=None, backup_token="rotated")
+    restore_data_backup(settings, BytesIO(b'{"subscription":{"announce":"Second"}}'))
+    assert store.telegram_token() is None
+    assert store.authorize_backup("rotated")
+    assert not store.authorize_backup("old-backup-token")
 
 
 def test_secrets_backup_is_skipped_without_configured_ssh_key(tmp_path: Path) -> None:

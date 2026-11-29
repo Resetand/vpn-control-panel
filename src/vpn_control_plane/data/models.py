@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from vpn_control_plane.data.subscription_types import (
     DEFAULT_SUBSCRIPTION_TYPE,
-    normalize_subscription_types,
-    resolve_subscription_title,
 )
 
 SubscriptionTypeId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
@@ -19,7 +17,7 @@ class StateModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
-# A flag stays out of data.json until it is set, so existing records are written back unchanged.
+# Omit unset flags when serializing configuration.
 def _flag() -> bool:
     return Field(default=False, exclude_if=lambda flag: not flag)
 
@@ -52,12 +50,11 @@ class NodeInboundRecord(InboundFlags):
         return _strip_nonempty(value, "xui fallback client email")
 
 
-class NodeRecord(StateModel):
+class NodeInfo(StateModel):
     id: Annotated[int, Field(ge=1)]
     host: Annotated[str, Field(min_length=1)]
-    port: Annotated[int, Field(ge=1, le=65535)]
+    port: Annotated[int, Field(ge=1, le=65535)] | None = None
     base_path: str = Field(default="/", alias="basePath")
-    api_token: Annotated[str, Field(min_length=1)] = Field(alias="apiToken")
     scheme: Literal["http", "https"] = "https"
     label: str | None = None
     xui_fallback_client_email: str | None = Field(default=None, alias="xuiFallbackClientEmail")
@@ -73,11 +70,6 @@ class NodeRecord(StateModel):
             value = f"{value}/"
         return value
 
-    @field_validator("api_token")
-    @classmethod
-    def normalize_api_token(cls, value: str) -> str:
-        return _strip_nonempty(value, "api token")
-
     @field_validator("xui_fallback_client_email")
     @classmethod
     def strip_xui_fallback_client_email(cls, value: str | None) -> str | None:
@@ -86,12 +78,20 @@ class NodeRecord(StateModel):
         return _strip_nonempty(value, "xui fallback client email")
 
 
-class ExternalInboundRecord(InboundFlags):
+class NodeRecord(NodeInfo):
+    port: Annotated[int, Field(ge=1, le=65535)]
+    api_token: Annotated[str, Field(min_length=1)] = Field(alias="apiToken")
+
+    @field_validator("api_token")
+    @classmethod
+    def normalize_api_token(cls, value: str) -> str:
+        return _strip_nonempty(value, "api token")
+
+
+class ExternalInboundInfo(InboundFlags):
     tag: Annotated[str, Field(min_length=1)]
     label: Annotated[str, Field(min_length=1)]
-    # Either a literal share link (vless://..., wireguard://...) or a reference into an
-    # external subscription: "@<name>:<slug>" (exact) or "@<name>:~<regex>" (first match).
-    uri: Annotated[str, Field(min_length=1)]
+    uri: str | None = None
 
     @field_validator("tag")
     @classmethod
@@ -99,9 +99,14 @@ class ExternalInboundRecord(InboundFlags):
         return _strip_nonempty(value, "inbound tag")
 
 
+class ExternalInboundRecord(ExternalInboundInfo):
+    # A literal share link or a feed reference ("@name:slug" or "@name:~regex").
+    uri: Annotated[str, Field(min_length=1)]
+
+
 class ExternalSubscriptionRecord(StateModel):
     """An upstream subscription feed. Inbounds matching `inbound_filter` (by fragment) are
-    exported to the resolved-inbounds file; reference them from externalInbounds via
+    cached in SQLite and referenced from externalInbounds via
     "@<name>:<slug>"."""
 
     name: Annotated[str, Field(min_length=1)]
@@ -151,6 +156,15 @@ class ClientRecord(StateModel):
             return None
         return _strip_nonempty(value, "identifier")
 
+    @field_validator("telegram_id")
+    @classmethod
+    def canonical_telegram_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.isascii() or not value.isdecimal() or int(value) < 1:
+            raise ValueError("Telegram ID must be a positive integer")
+        return str(int(value))
+
     @field_validator("subscription_inbounds")
     @classmethod
     def strip_inbound_tags(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -195,28 +209,22 @@ class SubscriptionType(SubscriptionMetadata):
     def strip_tags(cls, value: list[str]) -> list[str]:
         return _strip_inbound_tags(value)
 
-    @field_validator("profile_title", mode="before")
-    @classmethod
-    def apply_legacy_title_suffix(cls, value: Any) -> Any:
-        return resolve_subscription_title(value)
 
-
-class ControlPlaneState(StateModel):
-    nodes: list[NodeRecord] = Field(default_factory=list)
-    external_inbounds: list[ExternalInboundRecord] = Field(default_factory=list, alias="externalInbounds")
+class ConfigurationView[Node: NodeInfo, External: ExternalInboundInfo](StateModel):
+    nodes: list[Node] = Field(default_factory=list)
+    external_inbounds: list[External] = Field(default_factory=list, alias="externalInbounds")
     external_subscriptions: list[ExternalSubscriptionRecord] = Field(
         default_factory=list, alias="externalSubscriptions"
     )
     clients: list[ClientRecord] = Field(default_factory=list)
     subscription_types: dict[SubscriptionTypeId, SubscriptionType] = Field(alias="subscriptionTypes")
 
-    @model_validator(mode="before")
-    @classmethod
-    def project_legacy_subscriptions(cls, value: Any) -> Any:
-        if isinstance(value, dict):
-            return normalize_subscription_types(value)
-        return value
 
+AdminConfiguration = ConfigurationView[NodeInfo, ExternalInboundInfo]
+SubscriptionConfiguration = ConfigurationView[NodeRecord, ExternalInboundRecord]
+
+
+class ControlPlaneState(SubscriptionConfiguration):
     @field_validator("subscription_types")
     @classmethod
     def require_default_type(cls, value: dict[str, SubscriptionType]) -> dict[str, SubscriptionType]:
@@ -226,6 +234,13 @@ class ControlPlaneState(StateModel):
 
     @model_validator(mode="after")
     def validate_inbound_tags(self) -> ControlPlaneState:
+        accounts = [client.telegram_id for client in self.clients if client.telegram_id is not None]
+        if len(accounts) != len(set(accounts)):
+            raise ValueError("a Telegram account may belong to only one client")
+        if len({client.id for client in self.clients}) != len(self.clients):
+            raise ValueError("duplicate client identity")
+        if len({node.id for node in self.nodes}) != len(self.nodes):
+            raise ValueError("duplicate node identity")
         known_tags: set[str] = set()
 
         def declare(tag: str) -> None:
@@ -306,7 +321,7 @@ class ExternalCatalogInbound:
 CatalogInbound = NodeCatalogInbound | ExternalCatalogInbound
 
 
-def build_inbound_catalog(state: ControlPlaneState) -> dict[str, CatalogInbound]:
+def build_inbound_catalog(state: SubscriptionConfiguration) -> dict[str, CatalogInbound]:
     catalog: dict[str, CatalogInbound] = {}
     for node in state.nodes:
         for inbound in node.inbounds:
@@ -317,13 +332,15 @@ def build_inbound_catalog(state: ControlPlaneState) -> dict[str, CatalogInbound]
 
 
 def effective_inbound_tags(
-    state: ControlPlaneState, client: ClientRecord, type_id: str = DEFAULT_SUBSCRIPTION_TYPE
+    state: SubscriptionConfiguration | AdminConfiguration,
+    client: ClientRecord,
+    type_id: str = DEFAULT_SUBSCRIPTION_TYPE,
 ) -> list[str]:
     subscription_type = state.subscription_types[type_id]
     return list(client.subscription_inbounds.get(type_id, subscription_type.inbound_tags))
 
 
-def subscription_metadata(state: ControlPlaneState, type_id: str) -> SubscriptionMetadata:
+def subscription_metadata(state: SubscriptionConfiguration, type_id: str) -> SubscriptionMetadata:
     subscription_type = state.subscription_types[type_id]
     return SubscriptionMetadata.model_validate(
         subscription_type.model_dump(include=set(SubscriptionMetadata.model_fields))

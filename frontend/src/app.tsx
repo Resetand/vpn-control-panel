@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Alert,
@@ -34,6 +34,8 @@ import {
 } from "lucide-react";
 import {
   Link,
+  matchPath,
+  matchRoutes,
   NavLink as RouterNavLink,
   Navigate,
   Route,
@@ -68,6 +70,29 @@ const sections = [
   { to: "/catalog", label: "Каталог", icon: Layers3 },
   { to: "/history", label: "История", icon: HistoryIcon },
 ];
+
+function stateRequest(pathname: string, search: string) {
+  const params = new URLSearchParams();
+  if (matchPath("/history", pathname)) {
+    params.set("screen", "history");
+    const filters = new URLSearchParams(search);
+    const clientId = filters.get("clientId");
+    const tag = filters.get("tag");
+    if (clientId) params.set("clientId", clientId);
+    else if (tag) params.set("tag", tag);
+  } else if (matchPath("/catalog", pathname)) {
+    params.set("screen", "catalog");
+  } else if (matchPath("/subscription", pathname)) {
+    params.set("screen", "subscription");
+  } else if (matchPath("/clients/actions/new", pathname)) {
+    params.set("screen", "client");
+  } else {
+    const clientId = matchRoutes([{ path: "/clients/:id" }], pathname)?.[0].params.id;
+    params.set("screen", clientId === undefined ? "clients" : "client");
+    if (clientId !== undefined) params.set("clientId", clientId);
+  }
+  return `/state?${params}`;
+}
 
 function Brand() {
   return (
@@ -212,7 +237,8 @@ function Console({
   endSession: () => void;
 }) {
   const [opened, { toggle, close }] = useDisclosure(false);
-  const [live, setLive] = useState<State>();
+  const [loaded, setLoaded] = useState<{ path: string; state: State }>();
+  const pendingState = useRef<AbortController | null>(null);
   const [draft, setDraft] = useState<Draft>();
   const [commitOpen, setCommitOpen] = useState(false);
   const [committing, setCommitting] = useState(false);
@@ -232,6 +258,13 @@ function Console({
   const [logoutAll, setLogoutAll] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const location = useLocation();
+  const statePath = stateRequest(location.pathname, location.search);
+  const currentStatePath = useRef(statePath);
+  const live = loaded?.path === statePath ? loaded.state : undefined;
+  useLayoutEffect(() => {
+    currentStatePath.current = statePath;
+  }, [statePath]);
+
   useEffect(() => {
     window.scrollTo(0, 0);
   }, [location.pathname]);
@@ -244,7 +277,8 @@ function Console({
       try {
         return await request<T>(path, body, csrfToken, signal);
       } catch (failure) {
-        if (failure instanceof ApiError && failure.status === 401) endSession();
+        if (!signal?.aborted && failure instanceof ApiError && failure.status === 401)
+          endSession();
         throw failure;
       }
     },
@@ -258,31 +292,34 @@ function Console({
     (baseState && validation.envelope
       ? showPendingAdditions(baseState, validation.envelope.changes)
       : baseState);
-  const application = publishedApplication(live, recentApplication);
+  const application = publishedApplication(loaded?.state, recentApplication);
   const items = Object.values(draft?.items ?? {});
   const issues = [
     ...new Set(items.flatMap((item) => (item.issue ? [item.issue] : []))),
   ];
 
-  const refresh = useCallback(
-    async (signal?: AbortSignal) => {
-      setError("");
-      try {
-        const next = await requestAdmin<State>("/state", undefined, signal);
-        setLive(next);
-        return next;
-      } catch (failure) {
-        if (!signal?.aborted) setError(errorMessage(failure));
-      }
-    },
-    [requestAdmin],
-  );
+  const refresh = useCallback(async () => {
+    pendingState.current?.abort();
+    const controller = new AbortController();
+    pendingState.current = controller;
+    const { signal } = controller;
+    const path = currentStatePath.current;
+    setError("");
+    try {
+      const state = await requestAdmin<State>(path, undefined, signal);
+      if (signal.aborted || path !== currentStatePath.current) return;
+      setLoaded({ path, state });
+      return state;
+    } catch (failure) {
+      if (!signal.aborted && path === currentStatePath.current)
+        setError(errorMessage(failure));
+    }
+  }, [requestAdmin]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    return () => controller.abort();
-  }, [refresh]);
+    void refresh();
+    return () => pendingState.current?.abort();
+  }, [refresh, statePath]);
 
   useEffect(() => {
     let lastActivity = 0;
@@ -420,7 +457,7 @@ function Console({
             {activeSection.label}
           </Group>
         </Group>
-        {live && (
+        {loaded && (
           <Button
             component={Link}
             to="/history"
@@ -430,7 +467,7 @@ function Console({
             size="compact-sm"
             leftSection={<HistoryIcon size={15} />}
           >
-            Версия {live.revision}
+            Версия {loaded.state.revision}
           </Button>
         )}
       </AppShell.Header>
@@ -654,15 +691,17 @@ function Console({
           preview={validation.preview}
           busy={committing}
           error={commitError}
-          names={Object.fromEntries(
-            [
-              ...inboundOptions(live.config),
-              ...inboundOptions(state.config),
-            ].map((option) => [option.value, option.name]),
-          )}
-          previousTypeLabels={subscriptionTypeLabels(
-            live.config.subscriptionTypes,
-          )}
+          names={{
+            ...validation.preview.previousNames,
+            ...Object.fromEntries(
+              [...inboundOptions(live.config), ...inboundOptions(state.config)]
+                .map((option) => [option.value, option.name]),
+            ),
+          }}
+          previousTypeLabels={
+            validation.preview.previousTypeLabels ??
+            subscriptionTypeLabels(live.config.subscriptionTypes)
+          }
           close={() => {
             setCommitOpen(false);
             setCommitError("");

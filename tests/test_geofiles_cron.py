@@ -1,27 +1,16 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
+from storage import seed_store
 from vpn_control_plane.crons.geofiles import update_geofiles_on_all_nodes
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 
 
 def write_state(tmp_path: Path, nodes: list[dict[str, object]]) -> None:
-    (tmp_path / "data.json").write_text(
-        json.dumps(
-            {
-                "nodes": nodes,
-                "externalInbounds": [],
-                "clients": [],
-                "defaultClientInboundTags": [],
-                "subscription": {},
-            }
-        ),
-        encoding="utf-8",
-    )
+    seed_store(tmp_path / "control-plane.db", {"nodes": nodes})
 
 
 @pytest.mark.asyncio
@@ -48,7 +37,7 @@ async def test_update_geofiles_on_all_nodes_continues_after_node_failure(tmp_pat
         async def close(self) -> None:
             closed.append(self.node.id)
 
-    await update_geofiles_on_all_nodes(ControlPlaneStore(tmp_path / "data.json"), client_factory=FakeClient)
+    await update_geofiles_on_all_nodes(ControlPlaneStore(tmp_path / "control-plane.db"), client_factory=FakeClient)
 
     assert updated == [1, 2]
     assert closed == [1, 2]

@@ -11,7 +11,6 @@ from vpn_control_plane.external_subscriptions.parser import (
 from vpn_control_plane.external_subscriptions.service import (
     ExternalSubscriptionService,
     build_resolved_inbounds,
-    run_external_subscription_refresh,
 )
 from vpn_control_plane.external_subscriptions.slug import assign_slugs, slugify
 
@@ -25,6 +24,5 @@ __all__ = [
     "build_resolved_inbounds",
     "parse_subscription_body",
     "resolve_reference",
-    "run_external_subscription_refresh",
     "slugify",
 ]

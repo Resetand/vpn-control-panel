@@ -18,9 +18,8 @@ from vpn_control_plane.data.models import (
     provisioned_inbound_tags,
     subscription_metadata,
 )
+from vpn_control_plane.data.revisions import ConfigurationRevision, ConfigurationSnapshot
 from vpn_control_plane.data.store import (
-    ConfigurationRevision,
-    ConfigurationSnapshot,
     ControlPlaneStore,
     RevisionConflictError,
     StateValidationError,

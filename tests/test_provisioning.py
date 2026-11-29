@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import secrets
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from storage import seed_store
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord, normalize_subscription_types
+from vpn_control_plane.data import store as store_module
 from vpn_control_plane.provisioning import (
     ProvisioningError,
     ProvisioningService,
@@ -16,6 +18,7 @@ from vpn_control_plane.provisioning import (
     compute_node_flow,
     telegram_client_id,
 )
+from vpn_control_plane.sync import ClientSyncService
 from vpn_control_plane.xui import XuiClientInfo, XuiInbound
 
 JsonObject = dict[str, Any]
@@ -23,7 +26,7 @@ SUBSCRIPTION_ID = "eHh4eHh4eHh4eHh4eHh4eHh4"
 
 
 def write_json(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value), encoding="utf-8")
+    seed_store(path, cast(dict[str, Any], value))
 
 
 def prepare_store(
@@ -36,8 +39,8 @@ def prepare_store(
     state = build_state(clients=clients or [], inbounds=inbounds)
     if abroad_tags is not None:
         state["defaultClientAbroadInboundTags"] = abroad_tags
-    write_json(tmp_path / "data.json", state)
-    return ControlPlaneStore(tmp_path / "data.json")
+    write_json(tmp_path / "control-plane.db", state)
+    return ControlPlaneStore(tmp_path / "control-plane.db")
 
 
 def build_state(
@@ -123,6 +126,9 @@ class FakeXuiClient:
     async def get_client(self, email: str) -> XuiClientInfo | None:
         return self._clients.get(email)
 
+    async def list_clients(self) -> list[XuiClientInfo]:
+        return list(self._clients.values())
+
     async def add_client(self, client: JsonObject, inbound_ids: list[int]) -> None:
         self.add_calls.append((client, inbound_ids))
         email = str(client.get("email", ""))
@@ -165,6 +171,124 @@ def service_with_fakes(
     return service, fake_clients
 
 
+def two_panel_store(tmp_path: Path) -> ControlPlaneStore:
+    return prepare_store(
+        tmp_path,
+        clients=[
+            {"id": "alice", "subId": "sub-alice", "inboundTags": ["a"]},
+            {"id": "bob", "subId": "sub-bob", "inboundTags": ["b"]},
+        ],
+        inbounds=[
+            {"tag": "a", "label": "A", "nodeId": 1, "xuiInboundId": 1},
+            {"tag": "b", "label": "B", "nodeId": 2, "xuiInboundId": 2},
+        ],
+        abroad_tags=[],
+    )
+
+
+@pytest.mark.asyncio
+async def test_issuance_to_another_panel_does_not_wait_for_pending_write(tmp_path: Path) -> None:
+    store = two_panel_store(tmp_path)
+    adding = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausedPanel(FakeXuiClient):
+        async def add_client(self, client: JsonObject, inbound_ids: list[int]) -> None:
+            adding.set()
+            await resume.wait()
+            await super().add_client(client, inbound_ids)
+
+    a, b = store.load_nodes()
+    panels = {a.id: PausedPanel(a, [inbound(1)]), b.id: FakeXuiClient(b, [inbound(2)])}
+
+    def factory(node: NodeRecord) -> Any:
+        return panels[node.id]
+
+    first = ProvisioningService(store, node_client_factory=factory)
+    second = ProvisioningService(ControlPlaneStore(store.data_file), node_client_factory=factory)
+    pending = asyncio.create_task(first.ensure_client("alice"))
+    try:
+        await asyncio.wait_for(adding.wait(), timeout=5)
+        issued = await asyncio.wait_for(second.ensure_client("bob"), timeout=1)
+        assert issued.created == 1
+    finally:
+        resume.set()
+        await asyncio.wait_for(pending, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_writes_to_the_same_panel_preserve_both_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = prepare_store(tmp_path, inbounds=[{"tag": "a", "label": "A", "nodeId": 1, "xuiInboundId": 1}])
+    adding = asyncio.Event()
+    resume = asyncio.Event()
+
+    class ReadModifyWritePanel(FakeXuiClient):
+        async def add_client(self, client: JsonObject, inbound_ids: list[int]) -> None:
+            clients = self._clients.copy()
+            if client["email"] == "alice":
+                adding.set()
+                await resume.wait()
+            clients[client["email"]] = XuiClientInfo(client=client, inbound_ids=inbound_ids)
+            self._clients = clients
+
+    panel = ReadModifyWritePanel(store.load_nodes()[0], [inbound(1)])
+    first = ProvisioningService(store, node_client_factory=lambda _: cast(Any, panel))
+    second = ProvisioningService(ControlPlaneStore(store.data_file), node_client_factory=lambda _: cast(Any, panel))
+    pending = asyncio.create_task(first.ensure_client("alice"))
+    try:
+        await asyncio.wait_for(adding.wait(), timeout=5)
+        monkeypatch.setattr(store_module, "PANEL_LOCK_TIMEOUT", 0.2)
+        with pytest.raises(ProvisioningError, match="timed out waiting for panel writes"):
+            await asyncio.wait_for(second.ensure_client("bob"), timeout=1)
+    finally:
+        resume.set()
+        await asyncio.wait_for(pending, timeout=5)
+
+    issued = await second.ensure_client("bob")
+    assert issued.created == 1
+    assert {client.client["email"] for client in await panel.list_clients()} == {"alice", "bob"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
+async def test_only_writing_sync_blocks_issuance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    store = two_panel_store(tmp_path)
+    listing = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausedPanel(FakeXuiClient):
+        async def list_clients(self) -> list[XuiClientInfo]:
+            listing.set()
+            await resume.wait()
+            return await super().list_clients()
+
+    a, b = store.load_nodes()
+    panels = {a.id: PausedPanel(a, [inbound(1)]), b.id: FakeXuiClient(b, [inbound(2)])}
+
+    def factory(node: NodeRecord) -> Any:
+        return panels[node.id]
+
+    sync = ClientSyncService(store, node_client_factory=factory, dry_run=dry_run)
+    provisioning = ProvisioningService(ControlPlaneStore(store.data_file), node_client_factory=factory)
+    pending = asyncio.create_task(sync.sync())
+    try:
+        await asyncio.wait_for(listing.wait(), timeout=5)
+        monkeypatch.setattr(store_module, "PANEL_LOCK_TIMEOUT", 0.2)
+        if dry_run:
+            issued = await asyncio.wait_for(provisioning.ensure_client("bob"), timeout=1)
+            assert issued.created == 1
+        else:
+            with pytest.raises(ProvisioningError, match="timed out waiting for panel writes"):
+                await asyncio.wait_for(provisioning.ensure_client("bob"), timeout=1)
+    finally:
+        resume.set()
+        await asyncio.wait_for(pending, timeout=5)
+
+
 @pytest.mark.asyncio
 async def test_selects_control_plane_ids_and_email() -> None:
     assert telegram_client_id(123456789) == "123456789"
@@ -195,11 +319,12 @@ async def test_new_client_provisioning_adds_to_all_nodes_and_persists_record(tmp
     assert payload_2["email"] == client_email("123")
     assert payload_2["flow"] == ""  # vmess → no flow
     assert ids_2 == [2]
-    saved = json.loads((tmp_path / "data.json").read_text(encoding="utf-8"))
+    saved = store.snapshot().raw
     assert saved["clients"] == [
         {
             "id": "123",
             "comment": "Kirill (@resetand)",
+            "telegramId": "123",
             "subId": SUBSCRIPTION_ID,
         }
     ]
@@ -227,11 +352,12 @@ async def test_returning_client_reuses_existing_inbound_assignments(tmp_path: Pa
     assert clients[2].add_calls == []
     assert clients[1].attach_calls == []
     assert clients[2].attach_calls == []
-    saved = json.loads((tmp_path / "data.json").read_text(encoding="utf-8"))
+    saved = store.snapshot().raw
     assert saved["clients"] == [
         {
             "id": "123",
             "comment": "Existing",
+            "telegramId": "123",
             "subId": SUBSCRIPTION_ID,
             "legacySubId": "123",
         }
@@ -378,7 +504,7 @@ async def test_third_subscription_type_provisions_its_own_inbounds(tmp_path: Pat
         )
     )
     state["subscriptionTypes"]["work"] = {"label": "Work", "inboundTags": ["work"]}
-    path = tmp_path / "data.json"
+    path = tmp_path / "control-plane.db"
     write_json(path, state)
     store = ControlPlaneStore(path)
     service, panels = service_with_fakes(store, {1: [inbound(1)], 2: [inbound(2)]})
@@ -451,7 +577,7 @@ async def test_concurrent_provisioning_for_same_client_is_serialized(tmp_path: P
 async def test_provisioning_keeps_admin_changes_saved_while_node_request_was_pending(tmp_path: Path) -> None:
     store = prepare_store(
         tmp_path,
-        clients=[{"id": "123", "comment": "Original", "telegram_id": "456", "sub_id": None}, {"id": "another"}],
+        clients=[{"id": "123", "comment": "Original", "telegram_id": "123", "sub_id": None}, {"id": "another"}],
         inbounds=[{"label": "One", "nodeId": 1, "xuiInboundId": 1}],
     )
     request_started = asyncio.Event()
@@ -480,12 +606,41 @@ async def test_provisioning_keeps_admin_changes_saved_while_node_request_was_pen
     issued = await issuing
 
     assert issued.client.comment == "Owner comment"
-    assert issued.client.telegram_id == "456"
+    assert issued.client.telegram_id == "123"
     assert issued.client.legacy_subscription_ids == {"123"}
-    assert store.snapshot().raw["clients"][0]["sub_id"] == SUBSCRIPTION_ID
-    assert [client.id for client in store.load_clients()] == ["123", "another", "new"]
+    assert store.snapshot().raw["clients"][0]["subId"] == SUBSCRIPTION_ID
+    assert [client.id for client in store.load_state().clients] == ["123", "another", "new"]
     assert store.load_state().subscription_types["default"].announce == "Maintenance"
     assert [revision.actor for revision in store.list_revisions()] == ["Owner", "Telegram", "Система"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_issuance_preserves_detached_client_and_reserves_a_new_identity(tmp_path: Path) -> None:
+    store = prepare_store(
+        tmp_path,
+        clients=[{"id": "123", "telegramId": "123", "subId": "original-subscription"}],
+        inbounds=[{"label": "One", "nodeId": 1, "xuiInboundId": 1}],
+    )
+    snapshot = store.snapshot()
+    snapshot.raw["clients"][0].pop("telegramId")
+    store.commit(snapshot.raw, expected_revision=snapshot.revision.id, actor="Owner", description="Unlink")
+    service, panels = service_with_fakes(store, {1: [inbound(1)]})
+
+    first, second = await asyncio.gather(
+        service.ensure_telegram_user(123, comment="New client"),
+        service.ensure_telegram_user(123, comment="New client"),
+    )
+
+    assert first.client == second.client
+    assert first.client.id != "123"
+    assert first.client.telegram_id == "123"
+    previous = store.subscription("original-subscription", "default")
+    assert previous is not None
+    assert previous[1].id == "123"
+    assert previous[1].telegram_id is None
+    [(payload, _)] = panels[1].add_calls
+    assert payload["email"] == first.client.id
+    assert payload["tgId"] == 123
 
 
 @pytest.mark.asyncio
@@ -570,3 +725,16 @@ async def test_retry_keeps_subscription_identity_after_partial_provisioning(tmp_
 
     assert configured is not None
     assert configured.client["subId"] == partial.client["subId"] == result.client.effective_sub_id
+
+
+@pytest.mark.asyncio
+async def test_manual_issuance_skips_a_reserved_panel_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = prepare_store(tmp_path, clients=[{"id": "taken", "subId": "existing", "inboundTags": []}])
+    candidates = iter(["taken", "available"])
+    monkeypatch.setattr(secrets, "token_hex", lambda _: next(candidates))
+    service, _ = service_with_fakes(store, {1: [inbound(1)], 2: [inbound(2)]})
+    result = await service.issue_manual_client(comment="Extra")
+    assert result.client.id == "available"
+    original = store.client_subscription("taken", "default")
+    assert original is not None
+    assert original[1].effective_sub_id == "existing"

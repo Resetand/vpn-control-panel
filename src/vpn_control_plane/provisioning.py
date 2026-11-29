@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from httpx import HTTPError
+from httpx import URL, HTTPError
 
 from vpn_control_plane.data import (
     ClientRecord,
@@ -16,9 +16,9 @@ from vpn_control_plane.data import (
     ExternalCatalogInbound,
     NodeCatalogInbound,
     NodeRecord,
-    build_inbound_catalog,
     provisioned_inbound_tags,
 )
+from vpn_control_plane.data.store import PanelWriteTimeout
 from vpn_control_plane.xui import XuiClientInfo, XuiError, XuiInbound, XuiNodeClient, XuiNodeEndpoint
 
 
@@ -53,9 +53,7 @@ def telegram_id_for_client_id(client_id: str) -> int | None:
 
 
 def effective_telegram_id(record: ClientRecord) -> int | None:
-    if record.telegram_id is not None and record.telegram_id.isdecimal():
-        return int(record.telegram_id)
-    return telegram_id_for_client_id(record.id)
+    return int(record.telegram_id) if record.telegram_id is not None else None
 
 
 def compute_node_flow(inbounds: list[XuiInbound], default_vless_flow: str) -> str:
@@ -90,14 +88,6 @@ def build_client_payload(
     if telegram_id is not None:
         payload["tgId"] = telegram_id
     return payload
-
-
-def generate_manual_client_id(existing_client_ids: set[str] | None = None) -> str:
-    existing_client_ids = existing_client_ids or set()
-    while True:
-        candidate = secrets.token_hex(4)
-        if candidate not in existing_client_ids:
-            return candidate
 
 
 def generate_subscription_id() -> str:
@@ -220,8 +210,6 @@ class ProvisioningService:
         self._default_vless_flow = default_vless_flow.strip()
         self._node_client_factory = node_client_factory or XuiNodeClient
         self._subscription_id_factory = subscription_id_factory
-        self._locks_guard = asyncio.Lock()
-        self._client_locks: dict[str, asyncio.Lock] = {}
 
     async def ensure_telegram_user(
         self,
@@ -236,9 +224,11 @@ class ProvisioningService:
         return await self.ensure_client(client_id, comment=display_comment, telegram_id=telegram_id, actor="Telegram")
 
     async def issue_manual_client(self, *, comment: str) -> ProvisioningResult:
-        state = await asyncio.to_thread(self._store.load_state)
-        client_id = generate_manual_client_id({client.id for client in state.clients})
-        return await self.ensure_client(client_id, comment=comment, telegram_id=None, actor="Telegram")
+        def new_record(client_id: str) -> ClientRecord:
+            return ClientRecord(id=client_id, subId=self._subscription_id_factory(), comment=comment)
+
+        reserved = await asyncio.to_thread(self._store.create_manual_client, new_record)
+        return await self._apply_reserved_client(reserved)
 
     async def ensure_client(
         self,
@@ -252,28 +242,9 @@ class ProvisioningService:
         if not client_id:
             raise ProvisioningError("client ID must not be empty")
 
-        async with await self._client_lock(client_id):
-            return await self._ensure_client_locked(client_id, comment=comment, telegram_id=telegram_id, actor=actor)
-
-    async def _client_lock(self, client_id: str) -> asyncio.Lock:
-        async with self._locks_guard:
-            lock = self._client_locks.get(client_id)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._client_locks[client_id] = lock
-            return lock
-
-    async def _ensure_client_locked(
-        self,
-        client_id: str,
-        *,
-        comment: str,
-        telegram_id: int | None,
-        actor: str,
-    ) -> ProvisioningResult:
         def assign_subscription_id(current: ClientRecord | None) -> ClientRecord:
             if current is None:
-                explicit_id = str(telegram_id) if telegram_id is not None and str(telegram_id) != client_id else None
+                explicit_id = str(telegram_id) if telegram_id is not None else None
                 return ClientRecord(
                     id=client_id, comment=comment, subId=self._subscription_id_factory(), telegramId=explicit_id
                 )
@@ -293,7 +264,18 @@ class ProvisioningService:
             assign_subscription_id,
             actor=actor,
             description="Клиент зарегистрирован",
+            telegram_id=str(telegram_id) if telegram_id is not None else None,
         )
+        return await self._apply_reserved_client(reserved)
+
+    async def _apply_reserved_client(self, reserved: ClientRecord) -> ProvisioningResult:
+        try:
+            async with self._store.client_panel_writes(client_email(reserved.id)):
+                return await self._reconcile_client(reserved)
+        except PanelWriteTimeout as exc:
+            raise ProvisioningError(str(exc)) from exc
+
+    async def _reconcile_client(self, reserved: ClientRecord) -> ProvisioningResult:
         record, targets = await self._current_targets(reserved)
         for _ in range(MAX_PROVISIONING_ATTEMPTS):
             created = reused = 0
@@ -318,19 +300,20 @@ class ProvisioningService:
         raise ProvisioningError("client assignments changed repeatedly during provisioning")
 
     async def _current_targets(self, reserved: ClientRecord) -> tuple[ClientRecord, list[tuple[NodeRecord, list[int]]]]:
-        state = await asyncio.to_thread(self._store.load_state)
-        record = next((item for item in state.clients if item.id == reserved.id), None)
-        if record is None or record.effective_sub_id != reserved.effective_sub_id:
+        found = await asyncio.to_thread(self._store.client_targets, reserved.id)
+        if found is None or found[0].effective_sub_id != reserved.effective_sub_id:
             raise ProvisioningError(f"client {reserved.id} was removed or its subscription identity changed")
-        return record, client_node_targets(state, record, build_inbound_catalog(state))
+        return found
 
     async def _reconcile_node(self, node: NodeRecord, record: ClientRecord, ids: list[int]) -> ClientReconciliation:
         client = self._node_client_factory(node)
         try:
             listed = {inbound.id: inbound for inbound in await client.list_inbounds()}
-            existing = await client.get_client(client_email(record.id))
-            return await reconcile_panel_client(
-                client, record, ids, listed, existing, default_vless_flow=self._default_vless_flow
-            )
+            endpoint = str(URL(XuiNodeEndpoint.from_node(node).base_url))
+            async with self._store.node_panel_writes(endpoint):
+                existing = await client.get_client(client_email(record.id))
+                return await reconcile_panel_client(
+                    client, record, ids, listed, existing, default_vless_flow=self._default_vless_flow
+                )
         finally:
             await client.close()

@@ -1,51 +1,34 @@
 # Restoring the VPN control plane
 
-`manifest.txt` says when the snapshot was taken, which nodes it covers and how many could not
-be fetched. Run `sh decrypt.sh` from the backup root. The files below are in `control-plane/state/`.
+`manifest.txt` records the snapshot time, node list and node download failures. Run `sh decrypt.sh` from the backup root. It writes the files below to `control-plane/state/`.
 
 | File | Contents |
 | --- | --- |
-| `data.json` | Control-plane state: nodes, inbounds, clients, subscription settings. |
-| `configuration-history/` | Configuration revisions through the included `data.json`. |
-| `.env` | Control-plane settings and secrets: bot token, panel API tokens, subscription salt. |
-| `external_subscriptions.resolved.json` | Cache of external subscription links, if the host had it. |
-| `nodes/<host>-<id>-x-ui.db` | 3x-ui panel database of a node: inbounds, clients, panel settings. |
-| `nodes/<host>-<id>-xray-config.json` | Xray configuration the panel generated; reference only. |
-| `nodes/node-backup-errors.txt` | Present only when some node files could not be fetched. |
+| `control-plane.db` | Consistent SQLite copy with published configuration, history, feed cache and service credentials. |
+| `.env` | Runtime settings and `VPN_STORAGE_KEY`, which the database needs to decrypt its stored credentials. |
+| `nodes/<host>-<id>-x-ui.db` | 3x-ui panel database with inbounds, clients, keys and panel settings. |
+| `nodes/<host>-<id>-xray-config.json` | Generated Xray configuration for reference. |
+| `nodes/node-backup-errors.txt` | Download failures, when present. |
 
-Not in the backup: TLS certificates (the subscription domain and the nodes) and files that
-exist only on the host, such as a server-local `docker-compose.override.yml`.
+Supply the TLS certificates and host-specific Compose overrides separately. Admin browser sessions live in a separate database. Log in again on a fresh host.
 
 ## Control plane
 
-To recover the current configuration and its archived revisions, use a fresh target with an
-empty `data/` directory. Stop the control plane first if it is running on the target. In a
-checkout of the control-plane repository, run the commands below with the absolute path to
-the decrypted state.
+Use a checkout that supports the backed-up SQLite schema. Stop the service and any background CLI jobs that write to the database. If replacing a live installation, save its current database and `.env` before proceeding.
+
+On a fresh host, install the recovered `.env` and use the packaged `make restore-data` command. For an HTTP or Make backup, supply the `.env` containing the matching `VPN_STORAGE_KEY` separately.
 
 ```sh
 state=/path/to/backup/control-plane/state
 install -m 0600 "$state/.env" .env
-if [ -d "$state/configuration-history" ] && [ ! -e "$state/.data.json.history" ]; then
-  ln -s configuration-history "$state/.data.json.history"
-fi
-make init VPN_HOST_DATA_FILE="$state/data.json"
+make restore-data BACKUP="$state/control-plane.db"
 ```
 
-The migration reads `.data.json.history/` next to the source `data.json` and restores the
-revision numbers and metadata. Check that `data/latest.json` points to the recovered revision.
-To restore only the current configuration into an existing installation as a new revision,
-run `make restore-data BACKUP="$state/data.json"`.
+Compose restores into `VPN_HOST_DATA_DIR`, which defaults to `./data`. The restore checks database integrity and key compatibility on a temporary file before replacing `control-plane.db`. If the stopped target still has SQLite journal files, recover or checkpoint its existing database before trying again.
 
-The migration restores the default external subscription cache at
-`data/external_subscriptions.resolved.json`. If `VPN_EXTERNAL_SUBSCRIPTIONS_RESOLVED` sets
-a custom path, install the archived cache there. When the backup has no cache, run
-`make resolve-external-subscriptions` before the first start so clients receive the
-external links on their next refresh.
+Keep the previous public subscription domain, port and routes so old URLs reach the restored service. Put the certificate at `VPN_SUBSCRIPTION_CERT_PATH`, point DNS to the recovered host and run `make start`. Check `/health`, a previously issued subscription URL and any configured backup endpoints.
 
-Put a certificate for `VPN_SUBSCRIPTION_DOMAIN` at `VPN_SUBSCRIPTION_CERT_PATH`, point the DNS
-name at the host, then `make start`. Check `/health`, a known subscription URL and `/backup`
-in the bot.
+For a legacy `data.json` or gzip archive containing `data.json`, `make restore-data BACKUP=<path>` publishes the imported configuration as a revision and keeps the service credentials already in SQLite. On a fresh installation it takes the Telegram and HTTP backup tokens from the legacy environment. If you need the original legacy revision history, import the entire legacy installation into an empty data directory as described in the repository upgrade instructions.
 
 ## A node panel
 
@@ -58,5 +41,4 @@ rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
 systemctl start x-ui
 ```
 
-The database keeps inbounds, clients, keys and the panel's own settings. Then
-`make sync DRY_RUN=1` on the control plane should report no changes for that node.
+Restore the node certificates and test a VPN link issued before the backup. Run `make sync DRY_RUN=1` on the control plane to compare the restored panel with the published configuration.

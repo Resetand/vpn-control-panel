@@ -1,6 +1,6 @@
 .env
 data
-local/data
+local/
 **/.history
 **/.*.history
 **/.*.versions
@@ -27,8 +27,6 @@ openspec
 .env.local
 .env.*local*
 data*.json
-local/nodes
-local/docker-compose.local.yml
 external_subscriptions*.resolved.json
 frontend/node_modules
 frontend/dist

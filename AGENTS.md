@@ -3,7 +3,7 @@ The project author prefers to keep russian language for a communication with age
 
 ## What this is
 
-A self-hosted VPN control plane. Users interact through a **Telegram bot** to get VPN access. Their VPN clients receive connection links via an **HTTP subscription endpoint**. The system wraps one or more [3x-ui](https://github.com/MHSanaei/3x-ui) panels and uses the active configuration at `data/latest.json` as the source of truth.
+A self-hosted VPN control plane. Users interact through a **Telegram bot** to get VPN access. Their VPN clients receive connection links via an **HTTP subscription endpoint**. The system wraps one or more [3x-ui](https://github.com/MHSanaei/3x-ui) panels and stores its source of truth in `data/control-plane.db`.
 
 ## Project layout
 
@@ -20,7 +20,7 @@ src/vpn_control_plane/   — application source
   crons/                 — scheduled jobs (geofiles, reports)
   backup/                — backup assembly
 tests/                   — pytest test suite
-data/                    — runtime state (latest.json points to the active numbered JSON revision)
+data/                    — runtime state (control-plane.db and browser-session database)
 .env                     — environment config; copy from .env.sample
 ```
 
@@ -29,7 +29,7 @@ data/                    — runtime state (latest.json points to the active num
 **Production** — Docker Compose is the primary deployment mechanism:
 
 ```
-make init      # create .env and prepare data/latest.json
+make init      # create .env and initialize the SQLite database
 make start     # build images and start (docker compose up -d)
 make stop      # stop containers
 make restart   # rebuild and restart
@@ -37,7 +37,7 @@ make logs      # follow logs
 make sync      # reconcile the active configuration with the 3x-ui panels
 ```
 
-For a legacy installation, stop the app before the first `make start`. It imports the former `data.json` and its history into `data/`. The old `VPN_HOST_DATA_FILE` value selects a custom legacy source.
+For a legacy installation, stop the app and add `VPN_STORAGE_KEY` to `.env` before the first `make init`. It imports the former `data/latest.json` or `data.json` with its history. `VPN_HOST_DATA_FILE` selects a custom source if the target data directory has no legacy configuration. See the upgrade steps in `README.md`.
 
 **Development** — tests and linters also run inside Docker (no local Python install required):
 
@@ -48,24 +48,9 @@ make format      # `ruff format` for local dev
 make typecheck   # `mypy` for local dev
 ```
 
-**Local stack** — real 3x-ui nodes and a control plane in Docker with configuration at `local/data/latest.json`:
-
-```
-make init-local                      # first time: init node DBs (bootstrap or seed from backup.db)
-make init-local INIT_ARGS=--restore  # re-seed from local/nodes/<host>/db/backup.db
-make run-local                       # start / restart everything
-make run-local XUI_VERSION=vX.X.X    # start nodes with the specified version
-make stop-local                      # stop everything
-make logs-local [SVC=app]            # follow logs
-```
-
-- `make init-local` creates the initial local config from the sample or migrates an existing `data.local.json` with its history. Stop the legacy local stack before migrating.
-- Node databases and certificates live in `local/nodes/<host>/{db,certs}/`.
-- `local/init-nodes.py` generates `local/docker-compose.local.yml` from the active configuration.
-
 ## 3x-ui API
 
-`openapi.3x-ui-3.2.0.json` — OpenAPI spec for the 3x-ui panel API (version 3.2.0). Use it as the reference when reading or modifying `src/vpn_control_plane/xui/`.
+When changing `src/vpn_control_plane/xui/`, use the [upstream OpenAPI schema](https://raw.githubusercontent.com/MHSanaei/3x-ui/main/frontend/public/openapi.json). For a specific panel version, check its own `/panel/api/openapi.json`.
 
 ## Core domain concepts
 

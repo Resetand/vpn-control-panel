@@ -9,10 +9,10 @@ The runtime is a small Compose stack: one Python service hosts the subscription 
 - React, TypeScript and Mantine for the admin interface. Vite produces static assets during the Docker build.
 - aiogram 3 for Telegram polling or future webhook handling.
 - httpx for 3x-UI API calls and node subscription fetching.
-- Pydantic v2 and pydantic-settings for environment settings and JSON state validation.
-- A data directory mounted at `/app/data`. The main stack uses `./data`, and the local stack uses `./local/data`.
-- `latest.json` is a relative symlink to the active numbered JSON snapshot. The `.history/` subdirectory stores revision metadata, the rebuildable history index and application results.
-- The default session database and external-subscription cache live beside the snapshots. The environment file stays outside the data directory.
+- Pydantic v2 and pydantic-settings for environment settings and configuration validation.
+- The host data directory (default `./data`) is mounted at `/app/data`.
+- `control-plane.db` stores published configuration, revision history, feed cache and service credentials. SQLite Online Backup produces a consistent copy while the application runs.
+- The default session database lives beside `control-plane.db`. The environment file holds `VPN_STORAGE_KEY` outside the data directory.
 - nginx 1.27 Alpine for TLS termination and reverse proxying to the app across a dedicated Compose ingress network.
 - pytest and pytest-asyncio for behavior-focused unit tests.
 - Ruff and mypy for linting, formatting, and static checks.

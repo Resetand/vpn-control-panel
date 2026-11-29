@@ -4,6 +4,7 @@
 # ~/.ssh automatically, or given with -i.
 # Usage: sh decrypt.sh [-i private_key]
 set -eu
+umask 077
 cd "$(dirname "$0")"
 
 identity=

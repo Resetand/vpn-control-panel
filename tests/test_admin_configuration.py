@@ -11,6 +11,7 @@ from argon2 import PasswordHasher
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from storage import seed_store
 from vpn_control_plane.admin.configuration import Change, differences, edit_configuration
 from vpn_control_plane.app import create_app
 from vpn_control_plane.config import Settings
@@ -21,6 +22,7 @@ from vpn_control_plane.data import (
     ExternalSubscriptionRecord,
     NodeRecord,
 )
+from vpn_control_plane.data.legacy import normalize_legacy_configuration
 from vpn_control_plane.external_subscriptions.cache import ResolvedExternalInbound
 from vpn_control_plane.external_subscriptions.service import ExternalSubscriptionService
 from vpn_control_plane.sync import ClientSyncReport, ClientSyncService
@@ -35,13 +37,12 @@ def panel(tmp_path: Path) -> Iterator[TestClient]:
         "externalInbounds": [{"tag": t, "label": t.upper(), "uri": f"ss://private-{t}"} for t in ("a", "b")],
         "subscription": {"announce": "Initial"},
     }
-    path = tmp_path / "data.json"
-    path.write_text(json.dumps(state))
+    path = tmp_path / "control-plane.db"
+    seed_store(path, state, token_salt="synthetic-salt")
     settings = Settings.model_validate(
         {
             "VPN_DATA_FILE": path,
             "VPN_ADMIN_PASSWORD_HASH": PasswordHasher().hash("test-password"),
-            "VPN_TELEGRAM_BOT_TOKEN": "1:local",
             "VPN_TELEGRAM_ADMIN_IDS": "1",
             "VPN_SUBSCRIPTION_TOKEN_SALT": "synthetic-salt",
             "VPN_SUBSCRIPTION_ROUTE": "/s/",
@@ -60,12 +61,9 @@ def panel(tmp_path: Path) -> Iterator[TestClient]:
 
 @pytest.fixture
 def typed_panel(panel: TestClient, tmp_path: Path) -> TestClient:
-    store = ControlPlaneStore(tmp_path / "data.json")
+    store = ControlPlaneStore(tmp_path / "control-plane.db")
     current = store.snapshot()
     raw = current.raw
-    raw.pop("subscription")
-    raw.pop("defaultClientInboundTags")
-    raw["clients"][1].pop("inboundTags")
     raw["clients"][1]["subscriptionInbounds"] = {"default": [], "work": []}
     raw["subscriptionTypes"] = {
         "default": {"label": "Default", "inboundTags": ["a", "b"]},
@@ -204,14 +202,13 @@ def test_change_and_restore_actual_subscription(panel: TestClient) -> None:
     assert panel.get("/admin/api/clients/router/delivery").json()["labels"] == ["A", "B"]
 
 
-def test_legacy_restore_preserves_env_title_and_hides_migration_from_history(
+def test_restoring_imported_revision_uses_saved_title_independent_of_environment(
     panel: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TEST_PROFILE_TITLE", "Legacy profile")
-    store = ControlPlaneStore(tmp_path / "data.json")
+    store = ControlPlaneStore(tmp_path / "control-plane.db")
     initial = store.snapshot()
-    legacy = initial.raw
-    legacy["subscription"]["profile_title"] = "${{ env.TEST_PROFILE_TITLE }}"
+    legacy = normalize_legacy_configuration({"subscription": {"profile_title": "${{ env.TEST_PROFILE_TITLE }}"}})
     old = store.commit(legacy, expected_revision=initial.revision.id, actor="Owner", description="Legacy title")
     edit = {
         "revision": old.id,
@@ -221,7 +218,7 @@ def test_legacy_restore_preserves_env_title_and_hides_migration_from_history(
 
     preview = panel.post("/admin/api/preview", json=edit).raise_for_status().json()
     assert preview["changes"] == [
-        {"path": "subscriptionTypes/default/profileTitle", "before": "••••", "after": "Edited"},
+        {"path": "subscriptionTypes/default/profileTitle", "before": "Legacy profile", "after": "Edited"},
     ]
     saved = panel.post("/admin/api/changes", json=edit).raise_for_status().json()
     history = panel.get(f"/admin/api/history/{saved['revision']}").raise_for_status().json()
@@ -234,14 +231,14 @@ def test_legacy_restore_preserves_env_title_and_hides_migration_from_history(
     monkeypatch.setenv("TEST_PROFILE_TITLE", "Title after restore")
 
     types = panel.get("/admin/api/state").raise_for_status().json()["config"]["subscriptionTypes"]
-    assert types["default"]["profileTitle"] == "Title after restore"
-    assert types["abroad"]["profileTitle"] == "Title after restore (Abroad)"
+    assert types["default"]["profileTitle"] == "Legacy profile"
+    assert types["abroad"]["profileTitle"] == "Legacy profile (Abroad)"
     historical = store.read_revision(old.id)
     assert historical is not None and historical.raw == legacy
 
 
 def test_restore_applies_configured_type_order(typed_panel: TestClient, tmp_path: Path) -> None:
-    store = ControlPlaneStore(tmp_path / "data.json")
+    store = ControlPlaneStore(tmp_path / "control-plane.db")
     initial = store.snapshot()
     raw = initial.raw.copy()
     types = raw["subscriptionTypes"]
@@ -290,7 +287,7 @@ def test_concurrent_client_and_announcement_then_stale_edit(panel: TestClient, t
     assert "subscription" not in state["config"]
     assert state["config"]["subscriptionTypes"]["default"]["announce"] == "Ready"
     assert state["config"]["subscriptionTypes"]["abroad"]["announce"] == "Initial"
-    assert "subscription" not in ControlPlaneStore(tmp_path / "data.json").snapshot().raw
+    assert "subscription" not in ControlPlaneStore(tmp_path / "control-plane.db").snapshot().raw
 
 
 def test_scoped_restore_preserves_new_clients(panel: TestClient) -> None:
@@ -331,7 +328,7 @@ def test_missing_inbound_cannot_create_broken_configuration(panel: TestClient) -
     assert panel.get("/admin/api/state").json()["revision"] == baseline
 
 
-def test_history_redacts_snake_case_and_edit_preserves_spelling() -> None:
+def test_history_redacts_imported_secrets_and_rename_preserves_assignments() -> None:
     raw = {
         "nodes": [
             {
@@ -347,6 +344,7 @@ def test_history_redacts_snake_case_and_edit_preserves_spelling() -> None:
         "default_client_inbound_tags": ["one", "two"],
         "subscription": {"support_url": "https://support.example.test/synthetic-support-token"},
     }
+    raw = normalize_legacy_configuration(raw)
     diff = json.dumps([entry.public() for entry in differences({}, raw)])
     for secret in ("synthetic-private", "synthetic-secret", "test-private", "synthetic-support-token"):
         assert secret not in diff
@@ -354,8 +352,8 @@ def test_history_redacts_snake_case_and_edit_preserves_spelling() -> None:
     updated, _ = edit_configuration(raw, change, client_id="unused", subscription_id="unused")
     assert updated["subscriptionTypes"]["default"]["inboundTags"] == ["new", "two"]
     assert updated["clients"][0]["subscriptionInbounds"]["abroad"] == ["new"]
-    assert updated["nodes"][0]["inbounds"][0]["xui_inbound_id"] == 1
-    assert "externalInbounds" not in updated
+    assert updated["nodes"][0]["inbounds"][0]["xuiInboundId"] == 1
+    assert updated["externalInbounds"][0]["tag"] == "two"
 
 
 def test_edit_matches_normalized_node_id_and_keeps_equivalent_raw_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -372,6 +370,7 @@ def test_edit_matches_normalized_node_id_and_keeps_equivalent_raw_values(monkeyp
             }
         ]
     }
+    raw = normalize_legacy_configuration(raw)
     change = Change(revision=1, kind="node", key="1", data={"port": 443, "basePath": "/panel/", "label": "Node"})
 
     updated, key = edit_configuration(raw, change, client_id="unused", subscription_id="unused")
@@ -389,14 +388,15 @@ def test_inbound_rename_matches_normalized_tag_and_preserves_other_assignments(t
         "default_client_inbound_tags": [" other ", " old "],
         "clients": [{"id": " client ", "abroad_inbound_tags": [" old "]}],
     }
+    raw = normalize_legacy_configuration(raw)
     change = Change(revision=1, kind="inbound", key="old", data={"tag": "new"})
 
     updated, key = edit_configuration(raw, change, client_id="unused", subscription_id="unused")
 
     assert key == "new"
-    assert updated["subscriptionTypes"]["default"]["inboundTags"] == [" other ", "new"]
+    assert updated["subscriptionTypes"]["default"]["inboundTags"] == ["other", "new"]
     assert updated["clients"][0]["subscriptionInbounds"]["abroad"] == ["new"]
-    assert ControlPlaneStore(tmp_path / "data.json").validate_raw(updated).clients[0].id == "client"
+    assert ControlPlaneStore(tmp_path / "control-plane.db").validate_raw(updated).clients[0].id == "client"
 
 
 def test_type_ids_that_look_like_config_fields_remain_visible_in_diffs() -> None:
@@ -423,7 +423,7 @@ def test_type_ids_that_look_like_config_fields_remain_visible_in_diffs() -> None
 
 
 def test_clearing_unset_settings_does_not_create_a_raw_difference() -> None:
-    raw = {"default_client_abroad_inbound_tags": None}
+    raw = normalize_legacy_configuration({"default_client_abroad_inbound_tags": None})
     change = Change(
         revision=1,
         kind="settings",
@@ -495,6 +495,8 @@ def test_clearing_routing_also_clears_its_enable_flag(typed_panel: TestClient, t
 def test_scoped_restore_uses_normalized_client_id_and_keeps_saved_link_ids() -> None:
     raw = {"clients": [{"id": " client ", "sub_id": "stable", "legacy_sub_id": "legacy", "comment": "Current"}]}
     historic = {"clients": [{"id": "client", "subId": "old", "comment": "Original"}]}
+    raw = normalize_legacy_configuration(raw)
+    historic = normalize_legacy_configuration(historic)
     change = Change(revision=2, kind="restore", version=1, clientId="client")
 
     updated, key = edit_configuration(raw, change, client_id="unused", subscription_id="unused", historic=historic)
@@ -534,7 +536,7 @@ def test_client_creation_replay_uses_same_subscription(panel: TestClient) -> Non
 def test_history_pages_an_existing_journal_and_resolves_record_identities(
     panel: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = tmp_path / "data.json"
+    path = tmp_path / "control-plane.db"
     store = ControlPlaneStore(path)
     monkeypatch.setenv("HISTORY_CLIENT", " phone ")
     monkeypatch.setenv("HISTORY_TAG", " extra ")
@@ -543,9 +545,10 @@ def test_history_pages_an_existing_journal_and_resolves_record_identities(
     raw["clients"].append({"id": "${{env.HISTORY_CLIENT}}", "comment": "Before"})
     raw["external_inbounds"] = raw.pop("externalInbounds")
     raw["external_inbounds"].append({"tag": "${{ env.HISTORY_TAG }}", "label": "Extra", "uri": "ss://private"})
+    raw = normalize_legacy_configuration(raw)
     added = store.commit(raw, expected_revision=original.revision.id, actor="Owner", description="Added")
     raw["clients"][-1]["comment"] = "After"
-    raw["external_inbounds"][-1]["label"] = "Extra renamed"
+    raw["externalInbounds"][-1]["label"] = "Extra renamed"
     edited = store.commit(raw, expected_revision=added.id, actor="Owner", description="Edited")
     store.update_subscription("announce", "Later", actor="Telegram", description="Metadata only")
 
@@ -563,7 +566,7 @@ def test_history_pages_an_existing_journal_and_resolves_record_identities(
 
     monkeypatch.setenv("HISTORY_CLIENT", "renamed-phone")
     renamed = panel.get("/admin/api/history", params={"clientId": "renamed-phone"}).raise_for_status().json()
-    assert [item["revision"] for item in renamed["items"]] == [edited.id, added.id]
+    assert renamed["items"] == []
 
 
 def test_draft_projects_linked_changes_without_publishing_and_commits_once(
@@ -618,7 +621,7 @@ def test_draft_projects_linked_changes_without_publishing_and_commits_once(
 
 
 def test_draft_that_reverts_its_own_changes_leaves_original_raw_file(panel: TestClient, tmp_path: Path) -> None:
-    store = ControlPlaneStore(tmp_path / "data.json")
+    store = ControlPlaneStore(tmp_path / "control-plane.db")
     baseline = store.snapshot()
     draft = {
         "revision": baseline.revision.id,
@@ -639,7 +642,7 @@ def test_draft_that_reverts_its_own_changes_leaves_original_raw_file(panel: Test
 
 
 def test_draft_merges_unrelated_registration_and_rejects_conflicting_write(panel: TestClient, tmp_path: Path) -> None:
-    store = ControlPlaneStore(tmp_path / "data.json")
+    store = ControlPlaneStore(tmp_path / "control-plane.db")
     draft = {
         "revision": store.snapshot().revision.id,
         "changes": [
@@ -663,7 +666,7 @@ def test_draft_merges_unrelated_registration_and_rejects_conflicting_write(panel
     conflict = panel.post("/admin/api/draft/commit", json={**draft, "revision": rebased["revision"]})
     assert conflict.status_code == 409
     assert store.load_state().subscription_types["default"].announce == "Telegram announcement"
-    assert store.load_clients()[0].comment == ""
+    assert store.load_state().clients[0].comment == ""
 
     rebased_write = (
         panel.post(
@@ -674,7 +677,7 @@ def test_draft_merges_unrelated_registration_and_rejects_conflicting_write(panel
         .json()
     )
     assert rebased_write["revision"] == rebased["revision"] + 2
-    assert store.load_clients()[0].comment == "Kitchen"
+    assert store.load_state().clients[0].comment == "Kitchen"
 
 
 def test_draft_rejects_changed_inherited_assignment_even_with_same_affected_client(panel: TestClient) -> None:
@@ -742,7 +745,7 @@ def test_draft_rolls_back_snapshot_and_edits_it_as_one_revision(panel: TestClien
 def test_draft_discovery_reads_unpublished_credentials_without_updating_cache(
     panel: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    store = ControlPlaneStore(tmp_path / "data.json")
+    store = ControlPlaneStore(tmp_path / "control-plane.db")
     baseline = store.snapshot()
     draft = {
         "revision": baseline.revision.id,
@@ -815,12 +818,123 @@ def test_only_revisions_with_an_expected_or_recorded_application_warn(panel: Tes
 
     # A manual retry can also be interrupted on a revision created outside the panel.
     snap = store.snapshot()
-    store.write_application(snap.revision.id, {"status": "unverified", "results": []})
+    store.begin_application(snap.revision.id)
     assert panel.get(state_url).raise_for_status().json()["application"]["status"] == "unverified"
 
     # A panel save publishes the revision before applying it to external services.
-    store.update_subscription("announce", "changed", actor="Владелец", description="Изменение настроек")
+    snap.raw["subscriptionTypes"]["default"]["announce"] = "changed"
+    store.commit(
+        snap.raw, expected_revision=snap.revision.id, actor="Владелец", description="Изменение настроек", apply=True
+    )
     assert panel.get(state_url).raise_for_status().json()["application"]["status"] == "unverified"
+
+
+@pytest.mark.parametrize("conflicting_publication", [False, True])
+def test_panel_apply_after_concurrent_publication(
+    panel: TestClient, monkeypatch: pytest.MonkeyPatch, conflicting_publication: bool
+) -> None:
+    store = cast(FastAPI, panel.app).state.store
+    snap = store.snapshot()
+    snap.raw["nodes"] = [
+        {
+            "id": 7,
+            "host": "local.test",
+            "port": 443,
+            "apiToken": "test-token",
+            "inbounds": [{"tag": "home", "label": "Home", "xuiInboundId": 17}],
+        }
+    ]
+    baseline = store.commit(snap.raw, expected_revision=snap.revision.id, actor="Setup", description="Add node")
+    staged_attempt = store.publication_attempt
+
+    def publish_concurrently(revision: int) -> int:
+        if conflicting_publication:
+            published = store.snapshot()
+            next(client for client in published.raw["clients"] if client["id"] == "router")["comment"] = "Latest"
+            store.commit(published.raw, expected_revision=revision, actor="Other process", description="Edit client")
+        else:
+            store.update_subscription("announce", "Concurrent notice", actor="Telegram", description="New notice")
+        return staged_attempt(revision)
+
+    monkeypatch.setattr(store, "publication_attempt", publish_concurrently)
+    added: list[tuple[str, list[int]]] = []
+
+    class TestNode:
+        def __init__(self, node: NodeRecord) -> None:
+            pass
+
+        async def list_inbounds(self) -> list[XuiInbound]:
+            return [XuiInbound(17, "vless", {}, {"network": "tcp"}, {}, {})]
+
+        async def list_clients(self) -> list[object]:
+            return []
+
+        async def add_client(self, payload: dict[str, str], inbound_ids: list[int]) -> None:
+            added.append((payload["comment"], inbound_ids))
+
+    monkeypatch.setattr("vpn_control_plane.sync.service.XuiNodeClient", TestNode)
+
+    saved = (
+        panel.post(
+            "/admin/api/changes",
+            json={
+                "revision": baseline.id,
+                "kind": "client",
+                "key": "router",
+                "data": {"subscriptionInbounds": {"default": ["home"]}},
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    latest = panel.get("/admin/api/state").raise_for_status().json()
+
+    assert latest["revision"] == saved["revision"] + 1
+    if conflicting_publication:
+        assert saved["applicationStatus"] == latest["application"]["status"] == "partial"
+        assert added == []
+        retry = panel.post("/admin/api/apply", json={}).raise_for_status().json()
+        assert retry["revision"] == latest["revision"]
+        assert retry["applicationStatus"] == "complete"
+        assert added == [("Latest", [17])]
+        store.update_subscription("announce", "After retry", actor="Telegram", description="New notice")
+        assert panel.get("/admin/api/state").raise_for_status().json()["application"]["status"] == "not_requested"
+    else:
+        assert saved["applicationStatus"] == "complete"
+        assert added == [("", [17])]
+        assert latest["config"]["subscriptionTypes"]["default"]["announce"] == "Concurrent notice"
+
+
+def test_failed_application_receipt_returns_the_committed_revision(panel: TestClient) -> None:
+    store = cast(FastAPI, panel.app).state.store
+    baseline = store.snapshot()
+    with store.connection(write=True) as db:
+        db.execute(
+            """
+            CREATE TRIGGER reject_receipt BEFORE UPDATE ON config_apply_attempt
+            BEGIN SELECT RAISE(ABORT, 'could not store receipt'); END
+            """
+        )
+
+    saved = (
+        panel.post(
+            "/admin/api/changes",
+            json={
+                "revision": baseline.revision.id,
+                "kind": "settings",
+                "data": {"subscriptionTypes": {"default": {"announce": "Published"}}},
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+
+    assert saved["applicationStatus"] == "partial"
+    assert saved["application"][-1]["ok"] is False
+    latest = panel.get("/admin/api/state").raise_for_status().json()
+    assert latest["revision"] == saved["revision"] == baseline.revision.id + 1
+    assert latest["config"]["subscriptionTypes"]["default"]["announce"] == "Published"
+    assert latest["application"]["status"] == "unverified"
 
 
 def test_partial_application_survives_replay_and_full_retry(panel: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -866,3 +980,52 @@ def test_partial_application_survives_replay_and_full_retry(panel: TestClient, m
     assert state["revision"] == new["revision"]
     assert state["application"] == {"status": "complete", "results": retry["application"]}
     assert retry["application"][0]["ok"] is True
+
+
+@pytest.mark.parametrize("delete_renamed", [False, True])
+def test_draft_recreated_inbound_gets_its_own_identity(panel: TestClient, delete_renamed: bool) -> None:
+    store = cast(FastAPI, panel.app).state.store
+
+    def identity(tag: str) -> str:
+        with store.connection() as db:
+            return db.execute("SELECT id FROM inbound WHERE tag=?", (tag,)).fetchone()[0]
+
+    original_id = identity("a")
+    final_tag = "c" if delete_renamed else "a"
+    changes = [{"kind": "inbound", "key": "a", "data": {"tag": "c"}}]
+    if delete_renamed:
+        changes.append({"kind": "delete-inbound", "key": "c"})
+    changes.append({"kind": "inbound", "data": {"tag": final_tag, "label": "Replacement", "uri": "ss://replacement"}})
+    draft = {"revision": store.snapshot().revision.id, "changes": changes}
+    panel.post("/admin/api/draft/preview", json=draft).raise_for_status()
+    panel.post("/admin/api/draft/commit", json=draft).raise_for_status()
+    assert identity(final_tag) != original_id
+    if not delete_renamed:
+        assert identity("c") == original_id
+
+
+@pytest.mark.parametrize("value", ["letters", "0", "-12"])
+def test_invalid_telegram_id_fails_before_publication(panel: TestClient, value: str) -> None:
+    store = cast(FastAPI, panel.app).state.store
+    rev = store.snapshot().revision.id
+    draft = {"revision": rev, "changes": [{"kind": "client", "key": "router", "data": {"telegramId": value}}]}
+    assert panel.post("/admin/api/draft/preview", json=draft).status_code == 422
+    assert panel.post("/admin/api/draft/commit", json=draft).status_code == 422
+    assert store.snapshot().revision.id == rev
+
+
+def test_multi_operation_restore_replay_preserves_added_inbound(panel: TestClient) -> None:
+    store = cast(FastAPI, panel.app).state.store
+    old = store.snapshot()
+    store.update_subscription("announce", "changed", actor="Telegram", description="announce")
+    draft = {
+        "revision": store.snapshot().revision.id,
+        "changes": [
+            {"kind": "restore", "version": old.revision.id},
+            {"kind": "inbound", "data": {"tag": "new", "label": "New", "uri": "ss://new"}},
+        ],
+    }
+    initial = panel.post("/admin/api/draft/commit", json=draft).raise_for_status().json()
+    repeated = panel.post("/admin/api/draft/commit", json=draft).raise_for_status().json()
+    assert initial["revision"] == repeated["revision"]
+    assert store.snapshot().revision.id == initial["revision"]

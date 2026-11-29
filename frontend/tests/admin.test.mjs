@@ -148,7 +148,7 @@ function mockApi(handler) {
     const path = endpoint.pathname.replace(/^\/admin\/api/, '');
     const data = options.body === undefined ? undefined : JSON.parse(options.body);
     if (path === '/session') return Response.json({ csrfToken: 'test-token' });
-    return handler(path, data, endpoint.searchParams);
+    return handler(path, data, endpoint.searchParams, options.signal);
   };
 }
 
@@ -446,6 +446,36 @@ test('creating a client keeps the selected type and merges changes before and af
     assert.equal(latest[0].key, undefined);
     assert.deepEqual(latest[0].data, { subscriptionInbounds: { travel: ['b'], abroad: ['a'] } });
   });
+});
+
+test('navigation requests only the selected state and ignores a late response from another screen', async () => {
+  const initial = state({ revision: 4 });
+  let delayed;
+  let delayedSignal;
+  const scopes = [];
+  mockApi((endpoint, _, params, signal) => {
+    assert.equal(endpoint, '/state');
+    const screen = params.get('screen');
+    scopes.push([screen, params.get('clientId')]);
+    if (screen === 'clients') {
+      delayedSignal = signal;
+      return new Promise(resolve => { delayed = resolve; });
+    }
+    return Response.json(initial);
+  });
+
+  await render(react.createElement(App), '/clients/device?typeId=travel');
+  await waitFor(() => assert.equal(typeSelect()?.value, 'travel'));
+  await react.act(async () => document.querySelector('nav a[href="/clients"]').click());
+  await waitFor(() => assert.ok(delayed));
+  await react.act(async () => document.querySelector('nav a[href="/subscription"]').click());
+  await waitFor(() => assert.equal(field('Объявление').value, 'Текущее объявление'));
+  assert.equal(delayedSignal.aborted, true);
+  await react.act(async () => delayed(Response.json(state({ revision: 2, announce: 'Запоздалый ответ' }))));
+
+  assert.deepEqual(scopes, [['client', 'device'], ['clients', null], ['subscription', null]]);
+  assert.equal(field('Объявление').value, 'Текущее объявление');
+  assert.match(document.body.textContent, /Версия 4/);
 });
 
 test('one save includes changes across screens and keeps empty, inherited and untouched assignments distinct', async () => {

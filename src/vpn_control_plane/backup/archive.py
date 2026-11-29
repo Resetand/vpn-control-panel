@@ -8,10 +8,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from vpn_control_plane.backup import secrets
-from vpn_control_plane.backup.data import BACKUP_DATA_FILE_NAME
+from vpn_control_plane.backup.data import BACKUP_DATA_FILE_NAME, write_data_backup
 from vpn_control_plane.backup.nodes import collect_node_backup_files
+from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 from vpn_control_plane.xui import XuiNodeClient
 
@@ -36,19 +38,17 @@ class FullBackup:
 
 
 async def build_full_backup(
-    data_file: Path,
+    settings: Settings,
+    store: ControlPlaneStore,
     *,
-    ssh_public_key: str | None,
-    env_file: Path | None = None,
-    external_subscriptions_file: Path | None = None,
-    include_dir: Path | None = None,
     node_client_factory: Callable[[NodeRecord], XuiNodeClient] | None = None,
     now: datetime | None = None,
 ) -> FullBackup:
+    ssh_public_key = settings.backup_secrets_ssh_key
     if not ssh_public_key:
         raise secrets.SecretsBackupError(f"{secrets.BACKUP_SECRETS_ENV_KEY} is not set")
     now = now or datetime.now(UTC)
-    state, nodes = await asyncio.to_thread(_capture_state, data_file, env_file, external_subscriptions_file)
+    state, nodes = await asyncio.to_thread(_capture_state, settings, store)
     node_files = await collect_node_backup_files(nodes, node_client_factory=node_client_factory)
     state.extend((f"nodes/{name}", content) for name, content in node_files)
     return await asyncio.to_thread(
@@ -56,25 +56,28 @@ async def build_full_backup(
         state,
         now=now,
         ssh_public_key=ssh_public_key,
-        include_dir=include_dir,
+        include_dir=settings.backup_include_dir,
         nodes=",".join(f"{node.host}-{node.id}" for node in nodes),
         node_errors=str(sum(name == "node-backup-errors.txt" for name, _ in node_files)),
     )
 
 
-def _capture_state(
-    data_file: Path, env_file: Path | None, external_subscriptions_file: Path | None
-) -> tuple[list[tuple[str, bytes]], list[NodeRecord]]:
-    data, history, nodes = ControlPlaneStore(data_file).backup_snapshot()
-    state = [(BACKUP_DATA_FILE_NAME, data)]
-    state.extend((f"configuration-history/{name}", content) for name, content in history.items())
-    for path, name in (
-        (env_file, ".env"),
-        (external_subscriptions_file, "external_subscriptions.resolved.json"),
-    ):
-        if path is not None and path.is_file():
-            state.append((name, path.read_bytes()))
-    return state, nodes
+def _capture_state(settings: Settings, store: ControlPlaneStore) -> tuple[list[tuple[str, bytes]], list[NodeRecord]]:
+    if not settings.storage_key:
+        raise secrets.SecretsBackupError("VPN_STORAGE_KEY is required to recover the database backup")
+    key = settings.storage_key.get_secret_value()
+    with TemporaryDirectory(prefix="vpn-backup-") as directory:
+        backup = write_data_backup(store, Path(directory) / BACKUP_DATA_FILE_NAME)
+        capture = ControlPlaneStore.from_settings(settings, path=backup)
+        capture.verify_backup()
+        nodes = capture.load_nodes()
+        database = backup.read_bytes()
+
+    env_file = settings.backup_secrets_env_file
+    dotenv = env_file.read_bytes().rstrip(b"\n") + b"\n" if env_file.is_file() else b""
+    # Process environment can override the mounted dotenv file.
+    dotenv += f"VPN_STORAGE_KEY='{key}'\n".encode("ascii")
+    return [(BACKUP_DATA_FILE_NAME, database), (".env", dotenv)], nodes
 
 
 def _pack_backup(

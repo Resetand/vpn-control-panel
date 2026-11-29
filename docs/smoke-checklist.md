@@ -1,27 +1,24 @@
 # Smoke Checklist
 
-Use this checklist against a disposable 3x-UI test node before cutover. Run it with private runtime data and environment secrets, not committed sample data.
+Use this checklist against a disposable 3x-UI test node before cutover. Run it with a disposable database and test credentials.
 
 ## Prerequisites
 
-- `make init` has created `.env` and the runtime `data/latest.json` file.
-- `.env` contains `VPN_SUBSCRIPTION_ROUTE`, `VPN_SUBSCRIPTION_DOMAIN`, `VPN_SUBSCRIPTION_PORT`, `VPN_SUBSCRIPTION_CERT_PATH`, `VPN_TELEGRAM_BOT_TOKEN`, `VPN_TELEGRAM_ALLOWED_USER_IDS` or `VPN_TELEGRAM_ALLOWED_CHAT_ID`, `VPN_TELEGRAM_ADMIN_IDS`, `VPN_DEFAULT_VLESS_FLOW`, `BACKUP_HTTP_TOKEN`, optional `BACKUP_SECRETS_SSH_KEY`, and every secret referenced by `${{ env.VAR_NAME }}` in JSON data.
+- `make init` has created `.env` with `VPN_STORAGE_KEY` and initialized `data/control-plane.db`.
+- `.env` defines the public endpoint, Telegram access rules and the SSH public key for Telegram archives. Set the test Telegram and HTTP backup tokens with `make service-credentials`.
 - `VPN_SUBSCRIPTION_CERT_PATH` points to a directory with `fullchain.pem` and `privkey.pem`.
-- `nginx/templates/subscription.conf.esh` is present and `make up` starts the bundled nginx service successfully.
-- `data/latest.json` points to the 3x-UI test node panel API under `nodes[]`.
-- `data/latest.json` includes at least one managed `nodes[].inbounds[]` item and one `externalInbounds[]` raw URI.
-- The public subscription route is configured to the exact legacy path that existing clients use.
-- Existing clients that need old public URL compatibility have `legacySubId` in `data/latest.json` before stack restart.
+- The published configuration includes a 3x-UI test node with at least one managed inbound and a fixed external URI.
+- The subscription domain, port and route match the URLs used for the compatibility checks. Keep one URL issued before migration.
 
 ## Provision A New Client
 
-1. Start the stack with `make up` and confirm `curl http://127.0.0.1:8080/health` returns `{"status":"ok"}`.
+1. Start the stack with `make start` and confirm `curl http://127.0.0.1:8080/health` returns `{"status":"ok"}`.
 2. From an allowed Telegram user, send `/start` in a private chat.
 3. Confirm the bot replies with one subscription URL and one QR code.
 4. In 3x-UI, confirm a new client exists for every managed inbound in the effective client tag list.
 5. Confirm each 3x-UI client email is exactly `<xuiInboundId>_<telegram_user_id>` and `subId` equals the subscription identifier.
 6. Open the subscription URL in a VPN client and confirm the node-generated links connect successfully.
-7. Confirm the new record in `data/latest.json` has `subId` and does not have `legacySubId`.
+7. Confirm the admin panel lists the new client and can generate the same subscription URL.
 
 ## Returning User Idempotency
 
@@ -38,7 +35,7 @@ Use this checklist against a disposable 3x-UI test node before cutover. Run it w
 4. Confirm decoded links end with a trailing newline.
 5. Confirm link order matches the selected type in the client's `subscriptionInbounds`, or that type's `inboundTags` when the client has no override.
 6. Confirm response headers include configured metadata such as `profile-title`, `profile-update-interval`, `profile-web-page-url`, `support-url`, `routing`, and `routing-enable`.
-7. For a migrated client, request `legacySubId` and confirm the response is HTTP 302 to the random `subId` URL.
+7. For a migrated client, request `legacySubId` and confirm the response is HTTP 302 to the current public URL.
 
 ## Public Surface
 
@@ -56,12 +53,12 @@ Use this checklist against a disposable 3x-UI test node before cutover. Run it w
 
 ## Backup
 
-1. Download a backup with `curl -H "Authorization: Bearer $BACKUP_HTTP_TOKEN" -o data.tar.gz http://127.0.0.1:8080/backup`.
-2. Confirm the archive contains only `data.json`.
-3. Confirm the archive does not contain `.env`, logs, caches, Telegram tokens, or raw environment secret values.
-4. Send `/backup` as a Telegram admin and confirm the bot sends one `vpn-backup-<UTC time>.tar.gz` archive.
-5. Confirm it unpacks into `README.md`, `decrypt.sh` and `control-plane/` with `manifest.txt`, `RESTORE.md` and `state.tar.gz.age`, plus any parts from `BACKUP_INCLUDE_HOST_DIR`.
-6. On a machine with the matching private key run `sh decrypt.sh` and confirm `control-plane/state/` holds `data.json`, `.env` and the node files.
+1. Download the database with `curl -H "Authorization: Bearer $BACKUP_HTTP_TOKEN" -o control-plane.db http://127.0.0.1:8080/backup`. Run `make backup-data` as a second entry point.
+2. Restore a copy into a stopped test installation with the same `VPN_STORAGE_KEY`. Start it and check that the client, revision history and feed cache are available. Open a prior subscription URL and check its links.
+3. Send `/backup` as a Telegram admin and confirm the bot sends one `vpn-backup-<UTC time>.tar.gz` archive.
+4. Confirm the archive contains `README.md`, `decrypt.sh`, `control-plane/` and any configured parts from `BACKUP_INCLUDE_HOST_DIR`.
+5. Decrypt with `sh decrypt.sh` and confirm `control-plane/state/` holds `control-plane.db`, `.env` and the node files.
+6. Restore the panel database and certificates on a test node. Connect using a VPN link issued before the backup.
 
 ## Admin configuration
 

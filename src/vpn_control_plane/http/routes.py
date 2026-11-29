@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-import secrets
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
+from starlette.background import BackgroundTask
 
-from vpn_control_plane.backup import DATA_BACKUP_FILE_NAME, build_data_backup
+from vpn_control_plane.backup.data import DATA_BACKUP_FILE_NAME
 from vpn_control_plane.catalog_metrics import CONTENT_TYPE as CATALOG_METRICS_CONTENT_TYPE
 from vpn_control_plane.catalog_metrics import render_inbound_info
 from vpn_control_plane.config import Settings
@@ -35,14 +37,14 @@ def create_router(
         return {"status": "ok"}
 
     @router.get("/backup")
-    async def backup(authorization: str | None = Header(default=None)) -> Response:
-        _authorize_backup(settings, authorization)
+    def backup(authorization: str | None = Header(default=None)) -> Response:
+        _authorize_backup(store, authorization)
         return _backup_response(store)
 
     # Served on the app port only: nginx publishes subscription routes and answers 404 to the rest.
     @router.get("/catalog/metrics")
-    async def catalog_metrics() -> Response:
-        return Response(render_inbound_info(store.load_state()), media_type=CATALOG_METRICS_CONTENT_TYPE)
+    def catalog_metrics() -> Response:
+        return Response(render_inbound_info(store.load_inbounds()), media_type=CATALOG_METRICS_CONTENT_TYPE)
 
     async def respond(request: Request, sub_id: str, accept: str | None, *, type_id: str) -> Response:
         built_subscription = await _build_subscription_or_404(service, sub_id, type_id=type_id)
@@ -89,21 +91,23 @@ def create_router(
 
 
 def build_subscription_service(settings: Settings, store: ControlPlaneStore) -> SubscriptionService:
-    token_salt = settings.subscription_token_salt.get_secret_value() if settings.subscription_token_salt else None
-    return SubscriptionService(
-        store,
-        public_base_url=settings.public_subscription_base_url,
-        token_salt=token_salt,
-        resolved_inbounds_path=settings.external_subscriptions_resolved_path,
-    )
+    return SubscriptionService(store, public_base_url=settings.public_subscription_base_url)
 
 
-def _backup_response(store: ControlPlaneStore) -> Response:
-    return Response(
-        content=build_data_backup(store.data_file),
-        media_type="application/gzip",
-        headers={"content-disposition": f'attachment; filename="{DATA_BACKUP_FILE_NAME}"'},
-    )
+def _backup_response(store: ControlPlaneStore) -> FileResponse:
+    temp = TemporaryDirectory()
+    path = Path(temp.name) / DATA_BACKUP_FILE_NAME
+    try:
+        store.online_backup(path)
+        return FileResponse(
+            path,
+            media_type="application/vnd.sqlite3",
+            filename=DATA_BACKUP_FILE_NAME,
+            background=BackgroundTask(temp.cleanup),
+        )
+    except BaseException:
+        temp.cleanup()
+        raise
 
 
 def _attach_subscription_headers(
@@ -162,10 +166,9 @@ def _accepts_html(accept: str | None) -> bool:
     return any(item.split(";", 1)[0].strip() == "text/html" for item in accept.lower().split(","))
 
 
-def _authorize_backup(settings: Settings, authorization: str | None) -> None:
-    if settings.backup_http_token is None:
+def _authorize_backup(store: ControlPlaneStore, authorization: str | None) -> None:
+    if not store.backup_enabled():
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="backup token is not configured")
     scheme, separator, token = (authorization or "").partition(" ")
-    expected_token = settings.backup_http_token.get_secret_value()
-    if separator != " " or scheme.lower() != "bearer" or not secrets.compare_digest(token, expected_token):
+    if separator != " " or scheme.lower() != "bearer" or not store.authorize_backup(token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid backup token")

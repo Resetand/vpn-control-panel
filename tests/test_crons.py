@@ -9,7 +9,6 @@ from vpn_control_plane.crons.base import App, interval_delays, run_iterations_fo
 
 def settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
-        "VPN_TELEGRAM_BOT_TOKEN": "token",
         "VPN_TELEGRAM_ADMIN_IDS": "1",
     }
     values.update(overrides)

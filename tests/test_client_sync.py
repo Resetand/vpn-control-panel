@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import json
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from storage import seed_store
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 from vpn_control_plane.provisioning import client_email
 from vpn_control_plane.sync import ClientSyncService
@@ -109,8 +110,8 @@ def build_state(clients: list[JsonObject]) -> JsonObject:
 
 
 def prepare_store(tmp_path: Path, clients: list[JsonObject]) -> ControlPlaneStore:
-    path = tmp_path / "data.json"
-    path.write_text(json.dumps(build_state(clients)), encoding="utf-8")
+    path = tmp_path / "control-plane.db"
+    seed_store(path, build_state(clients))
     return ControlPlaneStore(path)
 
 
@@ -305,3 +306,35 @@ async def test_telegram_id_falls_back_to_numeric_client_id(tmp_path: Path) -> No
 
     payload, _ = node1.added[0]
     assert payload["tgId"] == 200
+
+
+@pytest.mark.asyncio
+async def test_late_sync_and_new_publication_leave_panel_at_new_revision(tmp_path: Path) -> None:
+    store = prepare_store(tmp_path, [{"id": "phone", "subId": "old", "inboundTags": ["n1a"]}])
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausedPanel(FakeNodeClient):
+        async def update_client(self, email: str, client: JsonObject) -> None:
+            if client["subId"] == "old":
+                started.set()
+                await asyncio.wait_for(resume.wait(), 5)
+            await super().update_client(email, client)
+            self._clients = [XuiClientInfo(client=client, inbound_ids=[1])]
+
+    node = PausedPanel(inbounds=[inbound(1)], clients=[existing_client("phone", inbound_ids=[1], sub_id="prior")])
+    older = asyncio.create_task(make_service(store, {1: node}).sync())
+    await asyncio.wait_for(started.wait(), 5)
+    snapshot = store.snapshot()
+    snapshot.raw["clients"][0]["subId"] = "new"
+    store.commit(snapshot.raw, expected_revision=snapshot.revision.id, actor="test", description="new credential")
+    latest = make_service(ControlPlaneStore(store.data_file), {1: node})
+    newer = asyncio.create_task(latest.sync())
+    try:
+        done, _ = await asyncio.wait({newer}, timeout=0.1)
+        assert not done
+    finally:
+        resume.set()
+        await asyncio.gather(older, newer)
+    assert [client["subId"] for _, client in node.updated] == ["old", "new"]
+    assert not (await latest.sync()).updated

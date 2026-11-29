@@ -1,254 +1,327 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import re
 import sqlite3
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Mapping
 from contextlib import closing
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import zip_longest
 from pathlib import Path
 
+from dotenv import dotenv_values
+
 from vpn_control_plane.data.configuration import RawConfiguration, same_configuration
-from vpn_control_plane.data.files import RevisionFiles, encode_json, fsync_directory, write_atomic
-from vpn_control_plane.external_subscriptions.cache import migrate_legacy_feed_cache
+from vpn_control_plane.data.files import fsync_directory
+from vpn_control_plane.data.legacy import LegacyRevision, normalize_legacy_configuration, read_legacy_history
+from vpn_control_plane.data.legacy import MigrationError as MigrationError
+from vpn_control_plane.data.legacy_cache import import_legacy_feed_cache
+from vpn_control_plane.data.legacy_identity import LegacyIdentities
+from vpn_control_plane.data.revisions import ConfigurationRevision
+from vpn_control_plane.data.store import ControlPlaneStore
+from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore
 
-ADMIN_SESSIONS_FILE = Path("admin-sessions.sqlite3")
-EXTERNAL_SUBSCRIPTIONS_RESOLVED_FILE = Path("external_subscriptions.resolved.json")
-REVISION_NAME = re.compile(r"([1-9][0-9]*)\.json")
+ADMIN_SESSIONS_FILE = "admin-sessions.sqlite3"
+EXTERNAL_SUBSCRIPTIONS_RESOLVED_FILE = "external_subscriptions.resolved.json"
 
 
-class MigrationError(ValueError):
-    pass
+@dataclass(frozen=True)
+class MigrationReport:
+    revision: int
+    revisions_imported: int
+    clients: int
+    nodes: int
+    feeds: int
+    cached_feeds: int
+    already_present: bool = False
 
 
 def migrate_data(
     source: Path,
     destination: Path,
     *,
-    admin_sessions_file: Path = ADMIN_SESSIONS_FILE,
-    external_subscriptions_resolved_file: Path = EXTERNAL_SUBSCRIPTIONS_RESOLVED_FILE,
-) -> int:
-    """Import a stopped legacy service's state and return the destination's current revision."""
-    legacy_history = source.with_name(f".{source.name}.history")
-    files = RevisionFiles(destination)
-    if legacy_history.resolve() == destination.resolve() or files.history.is_symlink():
-        raise MigrationError("destination must have its own revision storage")
-
-    with files.locked():
-        current_id = files.current_id()
-        if current_id is None and files.current.exists():
-            raise MigrationError(f"{files.current}: existing configuration file")
-
+    key: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    cache: Path | None = None,
+    dry_run: bool = False,
+    initialize: bool = False,
+) -> MigrationReport:
+    """Import a stopped service's JSON history into a separate SQLite file."""
+    env = _environment() if environment is None else environment
+    token_salt = env.get("VPN_SUBSCRIPTION_TOKEN_SALT")
+    legacy = read_legacy_history(source, single_revision=initialize)
+    if cache is not None and not cache.is_file():
+        raise MigrationError("requested legacy feed cache is not a file")
+    revisions = []
+    identities = LegacyIdentities()
+    for entry in legacy.revisions:
         try:
-            history_entries = list(legacy_history.iterdir())
-        except FileNotFoundError:
-            history_entries = []
-        revision_id = 0
-        for revision_id, (raw, metadata) in enumerate(_legacy_revisions(source, history_entries), start=1):
-            if current_id is not None and revision_id > current_id:
-                raise MigrationError(f"{files.current}: existing configuration history does not match the source")
-            _import_json(files.path(revision_id), raw, check_only=current_id is not None, mode=0o400)
-            _import_json(files.metadata_path(revision_id), metadata, check_only=current_id is not None)
-        if current_id is not None:
-            return current_id
+            raw = normalize_legacy_configuration(entry.raw, env, token_salt=token_salt)
+            renames = identities.match(raw)
+        except MigrationError as exc:
+            raise MigrationError(f"revision {entry.revision.id}: {exc}") from None
+        revisions.append(LegacyRevision(raw, entry.revision, entry.application, renames))
 
-        _check_destination_history(files, revision_id)
-        for receipt in history_entries:
-            match = re.fullmatch(r"apply-([1-9][0-9]*)", receipt.name)
-            if match and int(match[1]) <= revision_id:
-                _import_bytes(files.history / receipt.name, receipt.read_bytes())
-
-        if paths := _sidecar_paths(source.parent, destination, admin_sessions_file):
-            _import_database(*paths)
-        if paths := _sidecar_paths(source.parent, destination, external_subscriptions_resolved_file):
-            old_cache, new_cache = paths
-            config = _parse_object(source.read_bytes(), source)
-            content = migrate_legacy_feed_cache(
-                old_cache.read_bytes(),
-                config.get("externalSubscriptions", config.get("external_subscriptions")),
-                config_mtime=source.stat().st_mtime,
-                cache_mtime=old_cache.stat().st_mtime,
-            )
-            _import_bytes(new_cache, content)
-        files.activate(revision_id, replace=False)
-        return revision_id
+    return _install_database(
+        destination,
+        key=key,
+        environment=env,
+        revisions=revisions,
+        legacy_source=legacy.source if not initialize else None,
+        dry_run=dry_run,
+        import_cache=lambda staged: import_legacy_feed_cache(staged, _cache_path(legacy.source, cache, env), legacy),
+    )
 
 
-def _legacy_revisions(source: Path, history_entries: list[Path]) -> Iterator[tuple[RawConfiguration, RawConfiguration]]:
-    with source.open("rb") as current:
-        raw = _parse_object(current.read(), source)
-        changed_at = datetime.fromtimestamp(os.fstat(current.fileno()).st_mtime, UTC)
-    revisions = {
-        int(match[1]): snapshot for snapshot in history_entries if (match := REVISION_NAME.fullmatch(snapshot.name))
+def initialize_storage(
+    destination: Path,
+    *,
+    raw: RawConfiguration | None = None,
+    key: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    dry_run: bool = False,
+) -> MigrationReport:
+    """Create the initial database, optionally from a legacy-shaped seed."""
+    env = _environment() if environment is None else environment
+    revisions = []
+    if raw is not None:
+        normalized = normalize_legacy_configuration(raw, env, token_salt=env.get("VPN_SUBSCRIPTION_TOKEN_SALT"))
+        revisions.append(
+            LegacyRevision(normalized, ConfigurationRevision(1, datetime.now(UTC), "Система", "Исходная конфигурация"))
+        )
+    return _install_database(destination, key=key, environment=env, revisions=revisions, dry_run=dry_run)
+
+
+def restore_legacy_configuration(
+    store: ControlPlaneStore, raw: RawConfiguration, *, environment: Mapping[str, str] | None = None
+) -> ConfigurationRevision:
+    env = _environment() if environment is None else environment
+    token_salt = store.token_salt if store.data_file.is_file() else env.get("VPN_SUBSCRIPTION_TOKEN_SALT")
+    normalized = normalize_legacy_configuration(raw, env, token_salt=token_salt)
+    return store.restore(normalized, **_legacy_service_credentials(env))
+
+
+def _legacy_service_credentials(environment: Mapping[str, str]) -> dict[str, str | None]:
+    return {
+        "telegram_token": environment.get("VPN_TELEGRAM_BOT_TOKEN") or None,
+        "backup_token": environment.get("BACKUP_HTTP_TOKEN") or None,
     }
-    pending_path = next((entry for entry in history_entries if entry.name == "pending"), None)
-    revision_id = 0
-    latest: RawConfiguration | None = None
-    for revision_id, (stored_id, revision_path) in enumerate(sorted(revisions.items()), start=1):
-        if stored_id != revision_id:
-            raise MigrationError(f"{revision_path.parent}: configuration history is missing revision {revision_id}")
-        latest, metadata = _read_legacy_revision(revision_path)
-        if metadata["id"] != revision_id:
-            raise MigrationError(f"{revision_path}: revision ID does not match the file name")
-        yield latest, metadata
-    if pending_path is not None:
-        pending, metadata = _read_legacy_revision(pending_path)
-        if same_configuration(raw, pending):
-            if metadata["id"] != revision_id + 1:
-                raise MigrationError(f"{pending_path}: pending revision ID does not follow the history")
-            yield pending, metadata
-            return
-    if latest is None or not same_configuration(raw, latest):
-        actor, description = (
-            ("Внешнее изменение", "Файл конфигурации изменён вручную")
-            if latest is not None
-            else ("Система", "Исходная конфигурация")
+
+
+def _install_database(
+    destination: Path,
+    *,
+    key: str | None,
+    environment: Mapping[str, str],
+    revisions: list[LegacyRevision],
+    dry_run: bool,
+    legacy_source: Path | None = None,
+    import_cache: Callable[[ResolvedInboundsStore], int] | None = None,
+) -> MigrationReport:
+    key = key if key is not None else environment.get("VPN_STORAGE_KEY")
+    token_salt = environment.get("VPN_SUBSCRIPTION_TOKEN_SALT", "")
+    if destination.is_symlink():
+        raise MigrationError("destination must be a regular SQLite database")
+    if not dry_run:
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    temp_parent = None if dry_run else destination.parent
+    with tempfile.TemporaryDirectory(prefix=".sqlite-import-", dir=temp_parent) as working_directory:
+        staged_path = Path(working_directory) / "control-plane.db"
+        staged_path.touch(mode=0o600)
+        staged = ControlPlaneStore(staged_path, key=key, token_salt=token_salt)
+        for entry in revisions:
+            try:
+                staged.import_revision(entry.raw, entry.revision, application=entry.application, renames=entry.renames)
+            except (ValueError, OverflowError, sqlite3.IntegrityError):
+                raise MigrationError(
+                    f"revision {entry.revision.id}: SQLite configuration constraints rejected it"
+                ) from None
+        if not revisions:
+            staged.initialize()
+        staged.set_service_credentials(**_legacy_service_credentials(environment))
+        cached_feeds = import_cache(ResolvedInboundsStore(staged)) if import_cache else 0
+        staged.verify_ready()
+        snapshot = staged.snapshot()
+        report = MigrationReport(
+            revision=snapshot.revision.id,
+            revisions_imported=len(revisions),
+            clients=len(snapshot.raw["clients"]),
+            nodes=len(snapshot.raw["nodes"]),
+            feeds=len(snapshot.raw["externalSubscriptions"]),
+            cached_feeds=cached_feeds,
         )
-        yield (
-            raw,
-            {
-                "id": revision_id + 1,
-                "created_at": changed_at.isoformat(),
-                "actor": actor,
-                "description": description,
-            },
-        )
+        _finalize_sqlite_file(staged_path)
+
+        if destination.exists():
+            return _report_existing(destination, key, token_salt, revisions, report)
+        if legacy_source is not None:
+            _copy_sessions(legacy_source.parent, destination, environment, dry_run=dry_run)
+        if dry_run:
+            return report
+        try:
+            os.link(staged_path, destination)
+        except FileExistsError:
+            if destination.is_symlink():
+                raise MigrationError("destination must be a regular SQLite database") from None
+            return _report_existing(destination, key, token_salt, revisions, report)
+        fsync_directory(destination.parent)
+        return report
 
 
-def _read_legacy_revision(path: Path) -> tuple[RawConfiguration, RawConfiguration]:
-    metadata = _parse_object(path.read_bytes(), path)
-    raw = metadata.pop("raw", None)
-    if (
-        not isinstance(raw, dict)
-        or type(metadata.get("id")) is not int
-        or any(not isinstance(metadata.get(field), str) for field in ("created_at", "actor", "description"))
-    ):
-        raise MigrationError(f"{path}: invalid configuration revision")
+def _report_existing(
+    destination: Path, key: str | None, token_salt: str, revisions: list[LegacyRevision], report: MigrationReport
+) -> MigrationReport:
     try:
-        datetime.fromisoformat(metadata["created_at"])
-    except ValueError:
-        raise MigrationError(f"{path}: invalid revision creation date") from None
-    return raw, {field: metadata[field] for field in ("id", "created_at", "actor", "description")}
+        store = ControlPlaneStore(destination, key=key, token_salt=token_salt)
+        if revisions and (store.token_salt or "") != token_salt:
+            raise MigrationError("installed database uses a different public subscription token salt")
+        for entry in revisions:
+            existing = store.read_revision(entry.revision.id)
+            if (
+                existing is None
+                or existing.revision != entry.revision
+                or not same_configuration(existing.raw, entry.raw)
+            ):
+                raise MigrationError(f"installed database differs from source at revision {entry.revision.id}")
+        active_revision = store.snapshot().revision.id
+    except MigrationError:
+        raise
+    except (OSError, ValueError, sqlite3.Error):
+        raise MigrationError("destination already exists and does not match the installation") from None
+    return replace(report, revision=active_revision, already_present=True)
 
 
-def _parse_object(content: bytes, path: Path) -> RawConfiguration:
-    try:
-        value = json.loads(content.decode("utf-8"))
-    except ValueError:
-        raise MigrationError(f"{path}: expected a JSON object") from None
-    if not isinstance(value, dict):
-        raise MigrationError(f"{path}: expected a JSON object")
-    return value
+def _finalize_sqlite_file(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as db:
+        if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+            raise MigrationError("could not finalize the SQLite journal")
+        if (
+            db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
+            or db.execute("PRAGMA foreign_key_check").fetchone()
+        ):
+            raise MigrationError("imported database did not pass SQLite integrity checks")
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
 
 
-def _check_destination_history(files: RevisionFiles, revision_id: int) -> None:
-    for directory in (files.directory, files.history):
-        for path in directory.iterdir():
-            match = REVISION_NAME.fullmatch(path.name)
-            if match and int(match[1]) > revision_id:
-                raise MigrationError(f"{path}: conflicts with the configuration history being migrated")
-    index = files.history / "index.sqlite3"
-    if index.exists() or index.is_symlink():
-        raise MigrationError(f"{index}: existing configuration index")
-
-
-def _import_json(path: Path, value: RawConfiguration, *, check_only: bool, mode: int = 0o600) -> None:
-    if path.is_symlink():
-        raise MigrationError(f"{path}: unexpected symbolic link")
-    if path.exists():
-        if same_configuration(value, _parse_object(path.read_bytes(), path)):
-            return
-        raise MigrationError(f"{path}: conflicts with the configuration history being migrated")
-    if check_only:
-        raise MigrationError(f"{path}: missing revision in the existing configuration history")
-    write_atomic(path, encode_json(value), mode=mode, replace=False)
-
-
-def _import_bytes(path: Path, content: bytes) -> None:
-    if path.is_symlink():
-        raise MigrationError(f"{path}: unexpected symbolic link")
-    if path.exists():
-        if path.read_bytes() != content:
-            raise MigrationError(f"{path}: conflicts with the file being migrated")
-    else:
-        write_atomic(path, content, replace=False)
-
-
-def _sidecar_paths(source: Path, destination: Path, relative: Path) -> tuple[Path, Path] | None:
-    # Absolute paths refer to storage outside the relocated directory.
+def _copy_sessions(source: Path, storage: Path, environment: Mapping[str, str], *, dry_run: bool) -> None:
+    destination = storage.parent
+    relative = Path(environment.get("VPN_ADMIN_SESSIONS_FILE") or ADMIN_SESSIONS_FILE)
     if relative.is_absolute():
-        return None
+        return
     if relative == Path(".") or ".." in relative.parts:
-        raise MigrationError("sidecar paths must stay within the data directory")
-    if relative.parts[0] in (".history", "latest.json") or REVISION_NAME.fullmatch(relative.parts[0]):
-        raise MigrationError(f"{relative}: sidecar path conflicts with configuration storage")
-    old_path = source / relative
-    if not old_path.is_file():
-        return None
-    new_path = destination
-    for part in relative.parts:
-        new_path /= part
-        if new_path.is_symlink():
-            raise MigrationError(f"{new_path}: unexpected symbolic link")
-    if new_path.exists() and new_path.samefile(old_path):
-        return None
-    new_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return old_path, new_path
-
-
-def _import_database(source: Path, destination: Path) -> None:
+        raise MigrationError("session database path must stay within the data directory")
+    original_path, destination_path = source / relative, destination / relative
+    if destination_path == storage:
+        raise MigrationError("session database path conflicts with the destination for configuration")
+    if source.resolve() == destination.resolve():
+        return
+    if not original_path.is_file():
+        return
+    for parent in (destination_path, *destination_path.parents):
+        if parent == destination:
+            break
+        if parent.is_symlink():
+            raise MigrationError("destination session database path contains a symbolic link")
+    if not dry_run:
+        destination_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as original:
-            if destination.exists():
-                with closing(sqlite3.connect(destination.resolve().as_uri() + "?mode=ro", uri=True)) as existing:
-                    if any(a != b for a, b in zip_longest(original.iterdump(), existing.iterdump())):
-                        raise MigrationError(f"{destination}: conflicts with the database being migrated")
+        with (
+            closing(sqlite3.connect(original_path.resolve().as_uri() + "?mode=ro", uri=True)) as original,
+            tempfile.TemporaryDirectory(
+                prefix=".sessions-import-", dir=None if dry_run else destination_path.parent
+            ) as directory,
+        ):
+            temp = Path(directory) / destination_path.name
+            temp.touch(mode=0o600)
+            with closing(sqlite3.connect(temp)) as copy:
+                original.backup(copy)
+            _finalize_sqlite_file(temp)
+            if dry_run:
+                if destination_path.exists():
+                    _check_existing_sessions(temp, destination_path)
                 return
-            with tempfile.TemporaryDirectory(prefix=".migration-", dir=destination.parent) as directory:
-                temp = Path(directory) / destination.name
-                temp.touch(mode=0o600)
-                with closing(sqlite3.connect(temp)) as copy:
-                    original.backup(copy)
-                    copy.execute("PRAGMA journal_mode=DELETE")
-                with temp.open("rb") as file:
-                    os.fsync(file.fileno())
-                os.link(temp, destination)
-                fsync_directory(destination.parent)
+            try:
+                os.link(temp, destination_path)
+            except FileExistsError:
+                _check_existing_sessions(temp, destination_path)
+            fsync_directory(destination_path.parent)
     except sqlite3.Error:
-        raise MigrationError(f"{source}: could not migrate the session database") from None
+        raise MigrationError("could not migrate the legacy session database") from None
+
+
+def _check_existing_sessions(original: Path, destination: Path) -> None:
+    if destination.is_symlink():
+        raise MigrationError("destination session database path contains a symbolic link")
+    with (
+        closing(sqlite3.connect(original.resolve().as_uri() + "?mode=ro", uri=True)) as first,
+        closing(sqlite3.connect(destination.resolve().as_uri() + "?mode=ro", uri=True)) as second,
+    ):
+        if any(a != b for a, b in zip_longest(first.iterdump(), second.iterdump())):
+            raise MigrationError("existing session database differs from the source")
+
+
+def _cache_path(source: Path, cache: Path | None, environment: Mapping[str, str]) -> Path:
+    if cache is not None:
+        return cache
+    return source.parent / (
+        environment.get("VPN_EXTERNAL_SUBSCRIPTIONS_RESOLVED") or EXTERNAL_SUBSCRIPTIONS_RESOLVED_FILE
+    )
+
+
+def _environment(env_file: Path = Path(".env")) -> dict[str, str]:
+    values = {name: value for name, value in dotenv_values(env_file).items() if value is not None}
+    return {**values, **os.environ}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Migrate a legacy VPN control-plane configuration directory.")
-    parser.add_argument("--source", type=Path, required=True, help="Legacy configuration JSON file")
-    parser.add_argument("--destination", type=Path, required=True, help="New data directory")
-    parser.add_argument(
-        "--admin-sessions-file",
-        type=Path,
-        default=os.environ.get("VPN_ADMIN_SESSIONS_FILE") or ADMIN_SESSIONS_FILE,
-        help="Session database path relative to each data directory (defaults to VPN_ADMIN_SESSIONS_FILE)",
+    parser = argparse.ArgumentParser(
+        description="Validate and import stopped JSON storage into a separate SQLite database."
     )
+    parser.add_argument("--source", type=Path, help="Legacy JSON file or numbered revision directory")
+    parser.add_argument("--destination", type=Path, required=True, help="Destination SQLite file")
     parser.add_argument(
-        "--external-subscriptions-resolved-file",
-        type=Path,
-        default=os.environ.get("VPN_EXTERNAL_SUBSCRIPTIONS_RESOLVED") or EXTERNAL_SUBSCRIPTIONS_RESOLVED_FILE,
-        help="Subscription cache path relative to the data directory (defaults to VPN_EXTERNAL_SUBSCRIPTIONS_RESOLVED)",
+        "--initialize", action="store_true", help="Create a fresh database, optionally from one seed JSON"
     )
+    parser.add_argument("--dry-run", action="store_true", help="Validate the import without installing the database")
+    parser.add_argument("--cache", type=Path, help="Legacy feed cache override")
+    parser.add_argument("--env-file", type=Path, default=Path(".env"), help="Environment file (defaults to .env)")
     args = parser.parse_args()
+    if args.source is None and not args.initialize:
+        parser.error("provide --source or --initialize")
     try:
-        revision_id = migrate_data(
-            args.source,
-            args.destination,
-            admin_sessions_file=args.admin_sessions_file,
-            external_subscriptions_resolved_file=args.external_subscriptions_resolved_file,
-        )
-    except (OSError, ValueError) as exc:
-        parser.error(str(exc))
-    print(f"Current configuration revision: {revision_id}")
+        environment = _environment(args.env_file)
+        if args.source is None:
+            report = initialize_storage(args.destination, environment=environment, dry_run=args.dry_run)
+        else:
+            report = migrate_data(
+                args.source,
+                args.destination,
+                environment=environment,
+                cache=args.cache,
+                dry_run=args.dry_run,
+                initialize=args.initialize,
+            )
+    except OSError as exc:
+        parser.error(exc.strerror or "could not access the migration files")
+    except (ValueError, sqlite3.Error) as exc:
+        parser.error(str(exc) if isinstance(exc, MigrationError) else "could not initialize or validate SQLite storage")
+
+    action = (
+        "Validation complete"
+        if args.dry_run
+        else "Database already installed"
+        if report.already_present
+        else "Imported"
+    )
+    print(f"{action}. Current configuration revision: {report.revision}")
+    print(
+        f"Source revisions: {report.revisions_imported}, clients: {report.clients}, nodes: {report.nodes}, "
+        f"feeds: {report.feeds}, imported feed caches: {report.cached_feeds}"
+    )
 
 
 if __name__ == "__main__":

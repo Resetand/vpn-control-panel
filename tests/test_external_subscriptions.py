@@ -1,20 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import base64
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from vpn_control_plane.config import Settings
 from vpn_control_plane.data import (
     ControlPlaneStore,
     ExternalSubscriptionRecord,
-    StateValidationError,
     parse_external_subscription_ref,
 )
+from vpn_control_plane.data.legacy import MigrationError, normalize_legacy_configuration
 from vpn_control_plane.external_subscriptions import (
     ExternalSubscriptionService,
     ResolvedExternalInbound,
@@ -33,8 +32,57 @@ NL_GEO = "vless://uuid@1.1.1.1:443?type=tcp#%F0%9F%87%B1%F0%9F%87%B9%20%D0%9B%D0
 FI_WL = "vless://uuid@2.2.2.2:443?type=tcp#%F0%9F%87%AB%F0%9F%87%AE%20Finland%2C%20Extra%20Whitelist%20Bravo"
 
 
-def write_json(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value), encoding="utf-8")
+def _store(tmp_path: Path, raw: JsonObject) -> ControlPlaneStore:
+    store = ControlPlaneStore(tmp_path / "state.db")
+    store.restore(normalize_legacy_configuration(raw))
+    return store
+
+
+def _cache_save(store: ControlPlaneStore, resolved: list[ResolvedExternalInbound]) -> None:
+    cache = ResolvedInboundsStore(store)
+    [source] = cache.sources()
+    cache.save(source, resolved, refreshed_at=datetime(2026, 1, 1, tzinfo=UTC))
+
+
+@pytest.mark.asyncio
+async def test_successful_empty_feed_replaces_old_entries_and_respects_interval(tmp_path: Path) -> None:
+    store = _service_data(tmp_path)
+    responses = iter([f"{FI_WL}\n", ""])
+
+    async def fetch(url: str) -> str:
+        return next(responses)
+
+    service = ExternalSubscriptionService(store, fetcher=fetch)
+    first = await service.refresh_all()
+    assert first["blanc"]
+    assert await service.refresh_all() == {"blanc": []}
+    await service.refresh_due()
+    assert ResolvedInboundsStore(store).load(store.load_feeds()) == {"blanc": []}
+
+
+@pytest.mark.asyncio
+async def test_late_refresh_cannot_replace_newer_success(tmp_path: Path) -> None:
+    store = _service_data(tmp_path)
+    earlier_started = asyncio.Event()
+    earlier_released = asyncio.Event()
+
+    async def earlier(url: str) -> str:
+        earlier_started.set()
+        await earlier_released.wait()
+        return "vless://earlier#Bravo\n"
+
+    async def later(url: str) -> str:
+        return "vless://later#Bravo\n"
+
+    first = ExternalSubscriptionService(store, fetcher=earlier, now=lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    second = ExternalSubscriptionService(store, fetcher=later, now=lambda: datetime(2026, 1, 2, tzinfo=UTC))
+    pending = asyncio.create_task(first.refresh_all())
+    await earlier_started.wait()
+    await second.refresh_all()
+    earlier_released.set()
+
+    [entry] = (await pending)["blanc"]
+    assert entry.uri == "vless://later"
 
 
 # --------------------------------------------------------------------------- parser
@@ -129,28 +177,22 @@ def test_resolve_reference_exact_and_regex_and_missing() -> None:
     assert resolve_reference("@unknown:~x", resolved) is None
 
 
-# --------------------------------------------------------------------------- resolved-inbounds file store
+# --------------------------------------------------------------------------- resolved-inbounds storage
 
 
-def test_store_missing_and_corrupt_file_return_empty(tmp_path: Path) -> None:
-    sources = [ExternalSubscriptionRecord.model_validate(_blanc())]
-    assert ResolvedInboundsStore(tmp_path / "missing.json").load(sources) == {}
-    corrupt = tmp_path / "corrupt.json"
-    corrupt.write_text("{not json", encoding="utf-8")
-    assert ResolvedInboundsStore(corrupt).load(sources) == {}
+def test_untouched_feed_has_no_cache(tmp_path: Path) -> None:
+    store = _store(tmp_path, {"externalSubscriptions": [_blanc()]})
+    assert ResolvedInboundsStore(store).load(store.load_feeds()) == {}
 
 
 def test_store_roundtrip(tmp_path: Path) -> None:
-    path = tmp_path / "external_subscriptions_resolved.json"
-    store = ResolvedInboundsStore(path)
-    source = ExternalSubscriptionRecord.model_validate(_blanc())
-    store.save(_resolved(), [source])
+    store = _store(tmp_path, {"externalSubscriptions": [_blanc()]})
+    _cache_save(store, _resolved()["blanc"])
 
-    reloaded = store.load([source])
+    reloaded = ResolvedInboundsStore(ControlPlaneStore(store.data_file)).load(store.load_feeds())
     assert reloaded["blanc"][0].slug == "вильнюс-литва-extra"
-    encoded = path.read_text(encoding="utf-8")
-    assert source.url not in encoded
-    assert "updatedAt" in json.loads(encoded)["sources"]["blanc"]["entries"][0]
+    assert reloaded["blanc"][0].updated_at == _resolved()["blanc"][0].updated_at
+    assert b"vless://lt" not in store.data_file.read_bytes()
 
 
 # --------------------------------------------------------------------------- state model validation
@@ -180,10 +222,8 @@ def test_reference_to_known_subscription_loads_even_when_slug_absent(tmp_path: P
         subscriptions=[_blanc()],
         client_tags=["blanc-lt"],
     )
-    write_json(tmp_path / "data.json", state)
-
-    # No resolved file exists yet, but the friendly tag is declared so loading must not fail.
-    loaded = ControlPlaneStore(tmp_path / "data.json").load_state()
+    # The tag can be declared before its feed has been fetched.
+    loaded = _store(tmp_path, state).load_state()
     assert loaded.external_inbounds[0].uri == "@blanc:~литва"
 
 
@@ -193,10 +233,8 @@ def test_reference_to_unknown_subscription_is_rejected(tmp_path: Path) -> None:
         subscriptions=[_blanc()],
         client_tags=[],
     )
-    write_json(tmp_path / "data.json", state)
-
-    with pytest.raises(StateValidationError, match="unknown subscription"):
-        ControlPlaneStore(tmp_path / "data.json").load_state()
+    with pytest.raises(MigrationError, match="unknown subscription"):
+        _store(tmp_path, state)
 
 
 def test_reference_with_invalid_regex_is_rejected(tmp_path: Path) -> None:
@@ -205,18 +243,14 @@ def test_reference_with_invalid_regex_is_rejected(tmp_path: Path) -> None:
         subscriptions=[_blanc()],
         client_tags=[],
     )
-    write_json(tmp_path / "data.json", state)
-
-    with pytest.raises(StateValidationError, match="invalid regex"):
-        ControlPlaneStore(tmp_path / "data.json").load_state()
+    with pytest.raises(MigrationError, match="invalid regex"):
+        _store(tmp_path, state)
 
 
 def test_duplicate_subscription_name_is_rejected(tmp_path: Path) -> None:
     state = _state(external_inbounds=[], subscriptions=[_blanc(), _blanc(url="https://other")], client_tags=[])
-    write_json(tmp_path / "data.json", state)
-
-    with pytest.raises(StateValidationError, match="duplicate external subscription name"):
-        ControlPlaneStore(tmp_path / "data.json").load_state()
+    with pytest.raises(MigrationError, match="duplicate external subscription name"):
+        _store(tmp_path, state)
 
 
 def test_invalid_inbound_filter_regex_is_rejected() -> None:
@@ -252,60 +286,44 @@ def test_build_resolved_inbounds_without_filter_takes_all() -> None:
 # --------------------------------------------------------------------------- refresh service
 
 
-def _settings(tmp_path: Path) -> Settings:
-    return Settings(
-        VPN_TELEGRAM_BOT_TOKEN="x",
-        VPN_TELEGRAM_ADMIN_IDS="1",
-        VPN_DATA_FILE=str(tmp_path / "data.json"),
-        VPN_EXTERNAL_SUBSCRIPTIONS_RESOLVED=str(tmp_path / "external_subscriptions_resolved.json"),
-    )  # type: ignore[call-arg]
-
-
 def _service_data(tmp_path: Path) -> ControlPlaneStore:
-    write_json(
-        tmp_path / "data.json",
+    return _store(
+        tmp_path,
         _state(
             external_inbounds=[{"tag": "blanc-fi", "label": "🇫🇮 Финляндия", "uri": "@blanc:~bravo"}],
             subscriptions=[_blanc(inboundFilter="Bravo")],
             client_tags=["blanc-fi"],
         ),
     )
-    return ControlPlaneStore(tmp_path / "data.json")
 
 
 @pytest.mark.asyncio
-async def test_refresh_writes_file(tmp_path: Path) -> None:
+async def test_refresh_caches_filtered_links(tmp_path: Path) -> None:
     store = _service_data(tmp_path)
 
     async def fetch(url: str) -> str:
         return f"{NL_GEO}\n{FI_WL}\n"
 
-    service = ExternalSubscriptionService(_settings(tmp_path), store, fetcher=fetch)
+    service = ExternalSubscriptionService(store, fetcher=fetch)
     await service.refresh_due()
 
-    resolved = ResolvedInboundsStore(tmp_path / "external_subscriptions_resolved.json").load(
-        store.load_state().external_subscriptions
-    )
+    resolved = ResolvedInboundsStore(store).load(store.load_feeds())
     assert [r.slug for r in resolved["blanc"]] == ["finland-extra-whitelist-bravo"]
 
 
 @pytest.mark.asyncio
 async def test_refresh_keeps_last_known_on_fetch_failure(tmp_path: Path) -> None:
     store = _service_data(tmp_path)
-    cache = ResolvedInboundsStore(tmp_path / "external_subscriptions_resolved.json")
-    sources = store.load_state().external_subscriptions
-    cache.save(
-        {"blanc": [ResolvedExternalInbound(slug="cached", label="C", uri="vless://cached", updated_at="t")]},
-        sources,
-    )
+    cache = ResolvedInboundsStore(store)
+    _cache_save(store, [ResolvedExternalInbound(slug="cached", label="C", uri="vless://cached", updated_at="t")])
 
     async def failing(url: str) -> str:
         raise RuntimeError("boom")
 
-    service = ExternalSubscriptionService(_settings(tmp_path), store, fetcher=failing)
+    service = ExternalSubscriptionService(store, fetcher=failing)
     await service.refresh_due()
 
-    assert cache.load(sources)["blanc"][0].uri == "vless://cached"
+    assert cache.load(store.load_feeds())["blanc"][0].uri == "vless://cached"
 
 
 @pytest.mark.asyncio
@@ -317,7 +335,7 @@ async def test_refresh_respects_interval_and_dedupes_url(tmp_path: Path) -> None
         calls["n"] += 1
         return f"{FI_WL}\n"
 
-    service = ExternalSubscriptionService(_settings(tmp_path), store, fetcher=counting)
+    service = ExternalSubscriptionService(store, fetcher=counting)
     await service.refresh_due()
     await service.refresh_due()  # within 60-minute interval -> no refetch
 
@@ -332,18 +350,13 @@ async def test_refresh_respects_interval_and_dedupes_url(tmp_path: Path) -> None
 async def test_source_change_hides_previous_links_and_refetches_on_restart(
     tmp_path: Path, field: str, value: str
 ) -> None:
-    settings = _settings(tmp_path)
     store = _service_data(tmp_path)
-    subscription = SubscriptionService(
-        store,
-        public_base_url="https://example.test/s",
-        resolved_inbounds_path=settings.external_subscriptions_resolved_path,
-    )
+    subscription = SubscriptionService(store, public_base_url="https://example.test/s")
 
     async def original(url: str) -> str:
         return "vless://original#Finland-Bravo\n"
 
-    await ExternalSubscriptionService(settings, store, fetcher=original).refresh_due()
+    await ExternalSubscriptionService(store, fetcher=original).refresh_due()
     assert len((await subscription.build("tok")).links) == 1
     snapshot = store.snapshot()
     snapshot.raw["externalSubscriptions"][0][field] = value
@@ -356,7 +369,7 @@ async def test_source_change_hides_previous_links_and_refetches_on_restart(
         fetched.append(url)
         return "vless://replacement#Finland-Bravo-Alternate\n"
 
-    await ExternalSubscriptionService(settings, store, fetcher=replacement).refresh_due()
+    await ExternalSubscriptionService(store, fetcher=replacement).refresh_due()
 
     assert fetched == [store.load_state().external_subscriptions[0].url]
     [link] = (await subscription.build("tok")).links
@@ -364,30 +377,26 @@ async def test_source_change_hides_previous_links_and_refetches_on_restart(
 
 
 @pytest.mark.asyncio
-async def test_legacy_generated_cache_is_refetched_before_serving(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
+async def test_revision_restore_reuses_matching_cached_feed_without_network(tmp_path: Path) -> None:
     store = _service_data(tmp_path)
-    write_json(
-        settings.external_subscriptions_resolved_path,
-        {
-            "blanc": [
-                {"slug": "bravo", "label": "Bravo", "uri": "vless://legacy", "updatedAt": datetime.now(UTC).isoformat()}
-            ]
-        },
-    )
-    subscription = SubscriptionService(
-        store,
-        public_base_url="https://example.test/s",
-        resolved_inbounds_path=settings.external_subscriptions_resolved_path,
-    )
-    assert (await subscription.build("tok")).links == []
+    initial = store.snapshot()
+    _cache_save(store, [ResolvedExternalInbound(slug="bravo", label="Bravo", uri="vless://cached", updated_at="t")])
+    changed = store.snapshot().raw
+    changed["externalSubscriptions"][0]["url"] = "https://other.example/source"
+    store.commit(changed, expected_revision=initial.revision.id, actor="Owner", description="Replace source")
+    subscription = SubscriptionService(store, public_base_url="https://example.test/s")
+    assert not (await subscription.build("tok")).links
 
-    async def fetch(url: str) -> str:
-        return "vless://verified#Finland-Bravo\n"
+    store.commit(
+        initial.raw,
+        expected_revision=initial.revision.id + 1,
+        actor="Owner",
+        description="Restore",
+        restored_from=initial.revision.id,
+    )
 
-    await ExternalSubscriptionService(settings, store, fetcher=fetch).refresh_due()
     [link] = (await subscription.build("tok")).links
-    assert link.startswith("vless://verified")
+    assert link.startswith("vless://cached")
 
 
 # --------------------------------------------------------------------------- end-to-end render resilience
@@ -395,8 +404,8 @@ async def test_legacy_generated_cache_is_refetched_before_serving(tmp_path: Path
 
 @pytest.mark.asyncio
 async def test_subscription_render_resolves_refs_and_skips_missing(tmp_path: Path) -> None:
-    write_json(
-        tmp_path / "data.json",
+    store = _store(
+        tmp_path,
         _state(
             external_inbounds=[
                 {"tag": "blanc-se", "label": "🇸🇪 Швеция", "uri": "@blanc:~швеция"},
@@ -407,23 +416,45 @@ async def test_subscription_render_resolves_refs_and_skips_missing(tmp_path: Pat
             client_tags=["blanc-se", "blanc-missing", "wg"],
         ),
     )
-    store = ControlPlaneStore(tmp_path / "data.json")
-    resolved_path = tmp_path / "external_subscriptions_resolved.json"
-    ResolvedInboundsStore(resolved_path).save(
-        {
-            "blanc": [
-                ResolvedExternalInbound(
-                    slug="стокгольм-швеция-extra", label="🇸🇪 Стокгольм", uri="vless://se", updated_at="t"
-                )
-            ]
-        },
-        store.load_state().external_subscriptions,
+    _cache_save(
+        store,
+        [
+            ResolvedExternalInbound(
+                slug="стокгольм-швеция-extra", label="🇸🇪 Стокгольм", uri="vless://se", updated_at="t"
+            )
+        ],
     )
 
-    service = SubscriptionService(store, public_base_url="https://example.test/s", resolved_inbounds_path=resolved_path)
+    service = SubscriptionService(store, public_base_url="https://example.test/s")
     built = await service.build("tok")
 
     # Resolved Sweden + literal WG are present; the unresolved reference is silently skipped.
     assert any(link.startswith("vless://se") for link in built.links)
     assert any(link.startswith("wireguard://literal") for link in built.links)
     assert len(built.links) == 2
+
+
+@pytest.mark.asyncio
+async def test_damaged_cached_uri_preserves_other_links_from_the_same_subscription(tmp_path: Path) -> None:
+    store = _store(
+        tmp_path,
+        _state(
+            external_inbounds=[
+                {"tag": "a", "label": "A", "uri": "@blanc:a"},
+                {"tag": "b", "label": "B", "uri": "@blanc:b"},
+                {"tag": "local", "label": "Local", "uri": "vless://literal"},
+            ],
+            subscriptions=[_blanc()],
+            client_tags=["a", "b", "local"],
+        ),
+    )
+    _cache_save(
+        store,
+        [ResolvedExternalInbound(slug=slug, label=slug, uri=f"vless://{slug}", updated_at="t") for slug in ("a", "b")],
+    )
+    with store.connection(write=True) as db:
+        db.execute("UPDATE subscription_feed_entry SET uri_ciphertext=X'00' WHERE slug='a'")
+
+    links = (await SubscriptionService(store, public_base_url="https://example.test/s").build("tok")).links
+
+    assert [link.split("#")[0] for link in links] == ["vless://b", "vless://literal"]
