@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import os
 import sqlite3
@@ -11,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from storage import client_id, inbound_id, node_id, profile_id
-from vpn_control_plane.data import ControlPlaneStore, ExternalSubscriptionRecord, relational
+from storage import client_id, node_id, profile_id
+from vpn_control_plane.data import ControlPlaneStore, ExternalSubscriptionRecord
 from vpn_control_plane.data.legacy_identity import legacy_entity_id
 from vpn_control_plane.data.migrate import MigrationError, migrate_data, restore_legacy_configuration
 from vpn_control_plane.data.tokens import public_subscription_token
@@ -196,7 +197,9 @@ def test_migration_preserves_public_token_salt_and_service_credentials(tmp_path:
     assert store.telegram_token() == environment["VPN_TELEGRAM_BOT_TOKEN"]
     assert store.authorize_backup(environment["BACKUP_HTTP_TOKEN"])
     encoded = database.read_bytes()
-    assert all(secret.encode() not in encoded for secret in environment.values())
+    assert environment["VPN_SUBSCRIPTION_TOKEN_SALT"].encode() in encoded
+    assert environment["VPN_TELEGRAM_BOT_TOKEN"].encode() not in encoded
+    assert environment["BACKUP_HTTP_TOKEN"].encode() not in encoded
 
 
 def test_import_keeps_fingerprinted_cache_available_offline(tmp_path: Path) -> None:
@@ -226,7 +229,7 @@ def test_import_keeps_fingerprinted_cache_available_offline(tmp_path: Path) -> N
 
     [entry] = ResolvedInboundsStore(ControlPlaneStore(destination, key=KEY)).load([projected_feed])[feed_id]
     assert entry.uri == cached_uri
-    assert b"synthetic-secret-cached" not in destination.read_bytes()
+    assert cached_uri.encode() in destination.read_bytes()
 
 
 def test_feed_rename_in_history_preserves_cache_identity_across_restore(tmp_path: Path) -> None:
@@ -440,78 +443,135 @@ def test_concurrent_cli_imports_install_one_complete_database(tmp_path: Path) ->
     assert ControlPlaneStore(destination, key=KEY).snapshot().revision.id == 1
 
 
-def test_existing_sqlite_backup_upgrade_preserves_ids_tokens_cache_and_revision_history(tmp_path: Path) -> None:
-    source = tmp_path / "data.json"
-    history = tmp_path / ".data.json.history"
-    history.mkdir()
-    raw = {
-        "nodes": [{"id": 17, "host": "node.test", "port": 443, "apiToken": "fixture-credential"}],
-        "clients": [{"id": "123", "comment": "First"}],
-        "externalSubscriptions": [{"name": "provider", "url": "https://feed.test", "updateInterval": 60}],
-        "externalInbounds": [{"tag": "feed", "label": "Feed", "uri": "@provider:~edge"}],
-        "defaultClientInboundTags": ["feed"],
-    }
-    write_json(history / "1.json", {**revision_metadata(1), "raw": raw})
-    write_json(source, {**raw, "clients": [{"id": "123", "comment": "Updated"}]})
+@pytest.fixture(params=[1, 2])
+def old_sqlite_backup(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    # These backups were created by the original store and migrate_data at 5fff64b (v1) and ba0a3d3 (v2).
+    fixture = Path(__file__).parent / "fixtures" / f"sqlite-v{request.param}.db.gz"
     database = tmp_path / "state.db"
-    salt = "fixture-public-salt"
-    migrate_data(source, database, key=KEY, environment={"VPN_SUBSCRIPTION_TOKEN_SALT": salt})
-    store = ControlPlaneStore(database, key=KEY)
+    database.write_bytes(gzip.decompress(fixture.read_bytes()))
+    return database
+
+
+def test_existing_sqlite_backup_upgrade_preserves_configuration_and_history(old_sqlite_backup: Path) -> None:
+    with closing(sqlite3.connect(old_sqlite_backup)) as db:
+        node, ciphertext = db.execute("SELECT id, api_token_ciphertext FROM node").fetchone()
+        implicit_client = db.execute("SELECT id FROM client WHERE xui_email='123'").fetchone()[0]
+        feed, static, panel = [
+            db.execute("SELECT id FROM inbound WHERE label=?", (label,)).fetchone()[0]
+            for label in ("Feed", "Static", "Panel")
+        ]
+    store = ControlPlaneStore(old_sqlite_backup, key=KEY)
+
+    store.migrate_schema()
+    store.verify_backup()
+
+    with store.connection() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("SELECT api_token_ciphertext FROM node").fetchone()[0] == ciphertext
+    assert [revision.id for revision in store.list_revisions()] == [3, 2, 1]
+    assert store.snapshot().revision.restored_from == 2
+    assert [revision.id for revision in store.list_revisions(record=("client", implicit_client))] == [3, 2, 1]
+    assert store.read_application(1) == {
+        "status": "partial",
+        "results": [{"message": "fixture-1"}, {"message": "fixture-2"}],
+    }
+    assert store.token_salt == "fixture-public-salt"
+    assert store.telegram_token() == "fixture-telegram"
+    assert store.authorize_backup("fixture-backup")
+
+    state = store.load_state()
+    [loaded_node] = state.nodes
+    assert (loaded_node.id, loaded_node.base_path, loaded_node.api_token) == (
+        node,
+        "/panel-fixture/",
+        "fixture-node-credential",
+    )
+    assert state.clients[0].comment == "Последний"
+    assert next(inbound for inbound in state.external_inbounds if inbound.id == static).uri == "vless://fixture-static"
+    profile = next(profile for profile in state.subscription_types.values() if profile.code == "default")
+    assert profile.inbound_ids == [panel, static, feed]
+    assert profile.profile_web_page_url == "https://page.test/пример"
+    assert profile.subscription_userinfo == "upload=100; download=200"
+    assert profile.support_url == "https://support.test/fixtures"
+    assert profile.routing == "fixture-routing"
+    assert profile.routing_enable is True
+
+    for current, legacy, email in (
+        ("123", "123", "123"),
+        ("legacy@example.test", "separate-legacy", "legacy@example.test"),
+        ("explicit-current", "explicit-legacy", "explicit"),
+    ):
+        for token in (current, legacy, public_subscription_token(current, store.token_salt)):
+            selected = store.subscription(token, "default")
+            assert selected is not None
+            assert selected[1].xui_email == email
+            assert selected[1].sub_id == (None if email == "123" else current)
+            assert selected[1].legacy_sub_id == legacy
+
+
+def test_existing_sqlite_backup_upgrade_preserves_cache_for_restored_feed(old_sqlite_backup: Path) -> None:
+    store = ControlPlaneStore(old_sqlite_backup, key=KEY)
+    store.migrate_schema()
     cache = ResolvedInboundsStore(store)
-    [feed] = cache.sources()
-    instant = datetime(2026, 10, 20, tzinfo=UTC)
-    entry = ResolvedExternalInbound(slug="edge", label="Edge", uri="vless://fixture", updatedAt=instant.isoformat())
-    assert cache.save(feed, [entry], refreshed_at=instant)
-    backup = tmp_path / "v1-backup.db"
-    store.online_backup(backup)
-    _sqlite_v1_fixture(backup, store)
+    assert [feed.subscription.name for feed in cache.sources()] == ["live"]
 
-    restored = ControlPlaneStore(backup, key=KEY)
-    restored.verify_ready()
-    restored.verify_backup()
-
-    assert restored.snapshot() == store.snapshot()
-    historical = restored.read_revision(1)
-    assert historical == store.read_revision(1)
-    assert [revision.id for revision in restored.list_revisions(record=("client", client_id("123")))] == [2, 1]
-    assert ResolvedInboundsStore(restored).load(restored.load_feeds()) == {feed.id: [entry]}
-    for token in ("123", public_subscription_token("123", salt)):
-        selected = restored.subscription(token, "default")
-        assert selected is not None
-        view, client = selected
-        assert client.id == client_id("123")
-        assert client.sub_id is None
-        assert view.subscription_types[profile_id("default")].inbound_ids == [inbound_id("feed")]
+    historical = store.read_revision(1)
     assert historical is not None
-    restored.commit(historical.raw, expected_revision=2, actor="Owner", description="Restore", restored_from=1)
-    assert restored.load_state().clients[0].comment == "First"
+    store.commit(historical.raw, expected_revision=3, actor="Owner", description="Restore", restored_from=1)
 
-
-def _sqlite_v1_fixture(path: Path, store: ControlPlaneStore) -> None:
-    """Add the old schema fields and represent its implicit email token in snapshots."""
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("PRAGMA user_version=1")
-        db.execute("ALTER TABLE node ADD COLUMN public_id INTEGER NOT NULL DEFAULT 17")
-        db.execute("ALTER TABLE inbound ADD COLUMN tag TEXT NOT NULL DEFAULT 'feed'")
-        db.execute("UPDATE client_subscription_key SET legacy_ciphertext=NULL")
-        db.execute("DELETE FROM config_revision_change")
-        db.execute(
-            "INSERT INTO config_revision_change VALUES('client', ?, 1)",
-            (store.cipher.fingerprint("123"),),
-        )
-        for revision, snapshot in db.execute("SELECT id,snapshot_ciphertext FROM config_revision"):
-            rows: relational.SnapshotRows = json.loads(store.cipher.decrypt(snapshot))
-            [node] = rows["node"]
-            [inbound] = rows["inbound"]
-            node["public_id"] = 17
-            inbound["tag"] = "feed"
-            for key in rows["client_subscription_key"]:
-                if key["fingerprint"] == base64.b64encode(store.cipher.fingerprint("123")).decode("ascii"):
-                    key["legacy_ciphertext"] = None
-            db.execute(
-                "UPDATE config_revision SET snapshot_format=1, snapshot_ciphertext=? WHERE id=?",
-                (store.cipher.encrypt(json.dumps(rows)), revision),
+    sources = cache.sources()
+    assert [source.subscription.name for source in sources] == ["live", "removed"]
+    instant = datetime(2026, 10, 20, tzinfo=UTC)
+    assert [source.refreshed_at for source in sources] == [instant, instant]
+    assert cache.load(store.load_feeds()) == {
+        source.id: [
+            ResolvedExternalInbound(
+                slug="edge",
+                label="Edge",
+                uri=f"vless://fixture-{source.subscription.name}",
+                updatedAt=instant.isoformat(),
             )
+        ]
+        for source in sources
+    }
+    assert store.load_state().clients[0].comment == "Первый"
+
+
+@pytest.mark.parametrize(
+    "failure", ["wrong-key", "outer-ciphertext", "node-ciphertext", "invalid-row", "head-mismatch"]
+)
+def test_old_sqlite_backup_upgrade_rolls_back_on_invalid_data(old_sqlite_backup: Path, failure: str) -> None:
+    key, error = KEY, "invalid configuration snapshot 2"
+    if failure == "wrong-key":
+        key = base64.urlsafe_b64encode(bytes([1]) * 32).decode("ascii")
+        error = "storage key does not match the database"
+    with closing(sqlite3.connect(old_sqlite_backup)) as db:
+        if failure == "outer-ciphertext":
+            db.execute("UPDATE config_revision SET snapshot_ciphertext=? WHERE id=2", (b"broken",))
+        elif failure in ("node-ciphertext", "invalid-row"):
+            cipher = ControlPlaneStore(old_sqlite_backup, key=KEY).cipher
+            original = db.execute("SELECT snapshot_ciphertext FROM config_revision WHERE id=2").fetchone()[0]
+            snapshot = json.loads(cipher.decrypt(original))
+            if failure == "node-ciphertext":
+                snapshot["node"][0]["api_token_ciphertext"] = base64.b64encode(b"broken").decode("ascii")
+            else:
+                snapshot["node"][0] = "broken"
+            db.execute(
+                "UPDATE config_revision SET snapshot_ciphertext=? WHERE id=2", (cipher.encrypt(json.dumps(snapshot)),)
+            )
+        elif failure == "head-mismatch":
+            db.execute("UPDATE client SET comment='out of band' WHERE xui_email='123'")
+            error = "configuration differs from the published revision"
+        db.commit()
+        contents = list(db.iterdump())
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+
+    with pytest.raises(ValueError, match=error):
+        ControlPlaneStore(old_sqlite_backup, key=key).migrate_schema()
+
+    with closing(sqlite3.connect(old_sqlite_backup)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == version
+        assert list(db.iterdump()) == contents
 
 
 def test_standalone_json_restore_keeps_imported_entities_added_after_revision_one(tmp_path: Path) -> None:

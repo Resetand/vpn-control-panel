@@ -143,7 +143,7 @@ curl -H "Authorization: Bearer $BACKUP_HTTP_TOKEN" \
 
 For migration from an externally managed reverse proxy, configure `VPN_SUBSCRIPTION_DOMAIN`, `VPN_SUBSCRIPTION_PORT`, and `VPN_SUBSCRIPTION_ROUTE` to match the old public subscription URL, then switch traffic to the bundled nginx service.
 
-The HTTP backup contains the control-plane SQLite database, including configuration history, feed cache and encrypted service data. The HTTP token grants access to that full copy. Keep the database file private and store its recovery key separately.
+The HTTP backup contains the full SQLite database. Anyone holding the file can read client subscription keys, feed URLs and VPN connection links, including links in the cache and revision history. Only the 3x-ui API tokens and the Telegram bot token are encrypted with `VPN_STORAGE_KEY`. The HTTP backup token is checked by its fingerprint. Keep the database private and store its recovery key separately.
 
 Create local backups from the shared backup flows:
 
@@ -155,6 +155,33 @@ make backup-secrets
 `make backup-secrets` creates `backups/env.encrypted` only when `BACKUP_SECRETS_SSH_KEY` is set. To restore from the full Telegram backup, unpack it on a machine with the matching private key and `age` (`brew install age`), run `sh decrypt.sh`, and follow `control-plane/RESTORE.md`.
 
 Archives made before the per-part layout (`vpn-control-plane-backup.tar.gz`) have `data.json` and the node files in the clear and `.env` in `env.encrypted`: `age -d -i ~/.ssh/id_ed25519 env.encrypted | tar -xzf -` writes `.env`.
+
+## SQLite schema migrations
+
+The [control-plane changelog](src/vpn_control_plane/db/changelog/control-plane) and
+[admin session changelog](src/vpn_control_plane/db/changelog/admin-sessions) each start with
+`001-init.sql`. Use `make db-new DB=control-plane NAME=add-client-index` to create the next SQL
+file and declare its dependency. Choose `DB=admin-sessions` for the session database. Released
+steps are immutable. The two historical Python migrations convert encrypted configuration snapshots.
+
+`make db-status` shows applied and pending migrations without creating either database.
+Startup applies pending steps before serving requests. To inspect a release before opening traffic,
+build the image, stop the app and other writers, save both SQLite files and the matching storage key,
+then run:
+
+```sh
+make db-migrate
+make db-status
+make start
+```
+
+The migrator validates a private SQLite copy before atomically replacing each database.
+With a current database, a restart leaves its migration journal and VPN revision unchanged.
+When adopting an older installation, the schema and storage key identify the steps that have
+already run. Restoring a SQLite backup upgrades and verifies the staged file before installation.
+A problem with the session database disables admin login while public subscriptions remain available.
+To roll back an incompatible release, stop the writers and restore the saved files with the previous image.
+`make backup-data` captures the control-plane database in its original format. Browser sessions are separate.
 
 ## Upgrade an existing installation
 
@@ -186,6 +213,8 @@ uv run --locked python -m vpn_control_plane.data.migrate \
 
 Run `make start` and check `/health`, an existing subscription URL, HTTP `/backup` and Telegram `/backup` if enabled. Remove the imported tokens and template variables from the working `.env` once other services no longer use them. Restore a fresh SQLite backup into a separate directory using the same storage key and verify a pre-migration subscription and its history. After this check, remove the temporary import copy from the server and retain the secured pre-migration backup. Rolling back to the old JSON discards changes made since the switch.
 
+Before upgrading an existing SQLite v1 or v2 installation, retain a consistent database backup and its matching `VPN_STORAGE_KEY`. On startup the app upgrades the active configuration, history and feed cache on a private database copy, then verifies and installs it. Older releases require the pre-upgrade backup for rollback.
+
 ## Admin panel
 
 Open `https://<host>:433/admin/` to manage clients, subscriptions, nodes, external providers and configuration history. Set `VPN_ADMIN_PORT` and `VPN_ADMIN_PATH` in the Compose environment to change this address. The port must differ from `VPN_SUBSCRIPTION_PORT`. Paths may have multiple segments, for example `ops/admin`. Use a hostname covered by the existing TLS certificate and allow the admin TCP port in your firewall. Node.js is used only by the Docker build.
@@ -198,7 +227,7 @@ If a current or legacy subscription route starts with `/admin/`, the panel uses 
 
 A session survives an application restart and expires after seven idle days or fourteen days from login. "Выйти" closes the current browser session. "Завершить все сеансы" revokes all devices. To recover access, generate a new hash and run `make start`. The newly loaded hash invalidates earlier sessions. The private session database lives beside `control-plane.db` by default.
 
-SQLite holds the active configuration, complete revision snapshots and application outcomes. The admin panel publishes changes and restores earlier configuration as new revisions. See the [SQLite schema](docs/relational-configuration.md).
+SQLite holds the active configuration, complete revision snapshots and application outcomes. The catalog shows the saved feed URL or static connection URI when editing a source. To replace a node’s 3x-ui API token, enter the new token in its form. The admin panel publishes changes and restores earlier configuration as new revisions. See the [SQLite schema](docs/relational-configuration.md).
 
 Edits across the catalog, clients and subscription settings share one tab-local draft. Review the combined diff and save once to create a single revision. Drag connection rows by their handles to set subscription order. Keyboard users can pick up a row with Space, move it with arrow keys and drop it with Space.
 

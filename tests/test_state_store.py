@@ -572,7 +572,7 @@ import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("PRAGMA cache_size=2")
 db.execute("BEGIN IMMEDIATE")
-db.execute("UPDATE config_revision SET snapshot_ciphertext=randomblob(4000000)")
+db.execute("UPDATE config_revision SET snapshot_json=hex(zeroblob(2000000))")
 os._exit(0)
 """,
             str(store.data_file),

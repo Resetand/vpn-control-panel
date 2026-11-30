@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 def create_app(settings: Settings | None = None, *, start_telegram: bool = True) -> App:
     settings = settings or Settings()
     store = ControlPlaneStore.from_settings(settings)
+    store.migrate_schema()
     store.verify_ready()
     logger.info("Application configuration and state loaded")
 

@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import sqlite3
+import stat
 from collections import deque
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -23,6 +24,8 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from vpn_control_plane.config import Settings
+from vpn_control_plane.db import migrations
+from vpn_control_plane.db.locking import directory_lock
 
 logger = logging.getLogger(__name__)
 COOKIE_NAME = "__Host-vpn-admin"
@@ -82,28 +85,26 @@ class _SessionStore:
     def __init__(self, path: Path, password_hash: str) -> None:
         self._path = path
         self._credential = _digest(password_hash)
-        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
+        migrations.migrate(path, "admin-sessions")
+        if stat.S_IMODE(path.stat().st_mode) != 0o600:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS admin_credential (id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL)"
-            )
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS admin_session (
-                       token_digest TEXT PRIMARY KEY, created_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL
-                   )"""
-            )
             if not self._credential_matches(db):
                 db.execute("DELETE FROM admin_session")
                 db.execute("INSERT OR REPLACE INTO admin_credential VALUES (1, ?)", (self._credential,))
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self._path)) as db, db:
+        with (
+            directory_lock(self._path.parent, exclusive=False),
+            closing(migrations.connect(self._path, write=True)) as db,
+            db,
+        ):
             yield db
 
     def _credential_matches(self, db: sqlite3.Connection) -> bool:
@@ -162,7 +163,7 @@ class AdminAuth:
         if self._password_hash or path.exists():
             try:
                 self._sessions = _SessionStore(path, self._password_hash)
-            except (OSError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error):
                 logger.error("Admin access is disabled because the session store is unavailable")
                 self._password_hash = ""
 

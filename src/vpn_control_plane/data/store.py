@@ -35,7 +35,10 @@ from vpn_control_plane.data.revisions import (
 )
 from vpn_control_plane.data.secrets import Cipher
 from vpn_control_plane.data.subscription_types import DEFAULT_SUBSCRIPTION_TYPE
-from vpn_control_plane.data.upgrade import SCHEMA_VERSION, SNAPSHOT_FORMAT, upgrade_v1
+from vpn_control_plane.db import migrations
+from vpn_control_plane.db.locking import directory_lock
+
+SNAPSHOT_FORMAT = 3
 
 if TYPE_CHECKING:
     from vpn_control_plane.config import Settings
@@ -102,57 +105,59 @@ class ControlPlaneStore:
 
     @contextmanager
     def _transaction(self, *, write: bool, initialize: bool = False) -> Iterator[sqlite3.Connection]:
-        if initialize:
-            self.data_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            try:
-                fd = os.open(self.data_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                pass
-            else:
-                os.close(fd)
-        mode = "rw" if write else "ro"
-        uri = self.data_file.absolute().as_uri() + f"?mode={mode}"
+        path = self.data_file
         try:
-            with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=15)) as db:
-                db.row_factory = sqlite3.Row
-                db.execute("PRAGMA foreign_keys=ON")
-                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                try:
-                    version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if initialize and version == 0 and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
-                        self._create_schema(db)
-                    elif version != SCHEMA_VERSION and not (write and version == 1):
-                        raise StateValidationError(self.data_file, f"unsupported SQLite schema version {version}")
-                    check = db.execute("SELECT key_fingerprint FROM service_settings WHERE id=1").fetchone()
-                    if check is None or not hmac.compare_digest(
-                        check[0], self.cipher.fingerprint("storage-key-check/v1")
-                    ):
-                        raise StateValidationError(self.data_file, "storage key does not match the database")
-                    if version == 1:
-                        upgrade_v1(db, self.cipher)
-                    yield db
-                    db.commit()
-                except BaseException:
-                    db.rollback()
-                    raise
+            if initialize:
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with directory_lock(path.parent, exclusive=initialize):
+                if initialize and not path.exists() and not path.is_symlink():
+                    with migrations.candidate_file(path) as candidate:
+                        migrations.create_schema(candidate, "control-plane", self.cipher)
+                        with self._open(candidate, write=True, fresh=True) as db:
+                            yield db
+                else:
+                    with self._open(path, write=write) as db:
+                        yield db
         except sqlite3.IntegrityError as exc:
-            raise StateValidationError(self.data_file, f"configuration constraint failed: {exc}") from None
-        except sqlite3.DatabaseError as exc:
+            raise StateValidationError(path, f"configuration constraint failed: {exc}") from None
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise StateValidationError(path, str(exc)) from None
+
+    @contextmanager
+    def _open(self, path: Path, *, write: bool = False, fresh: bool = False) -> Iterator[sqlite3.Connection]:
+        with closing(migrations.connect(path, write=write)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            if fresh:
+                db.execute(
+                    "INSERT INTO service_settings(id,key_fingerprint,public_token_salt) VALUES(1,?,?)",
+                    (self.cipher.fingerprint("storage-key-check/v1"), self._initial_salt or None),
+                )
+            if not migrations.inspect_database(db, "control-plane").current:
+                raise StateValidationError(self.data_file, "database requires migration: run make db-migrate")
+            try:
+                migrations.check_key(db, self.cipher)
+            except ValueError as exc:
+                raise StateValidationError(self.data_file, str(exc)) from None
+            yield db
+            db.commit()
+
+    def migrate_schema(self, *, private_copy: bool = False) -> None:
+        try:
+            migrations.migrate(
+                self.data_file,
+                "control-plane",
+                cipher=self.cipher,
+                verify=self._verify_candidate,
+                private_copy=private_copy,
+            )
+        except (OSError, sqlite3.DatabaseError) as exc:
             raise StateValidationError(self.data_file, str(exc)) from None
 
-    def _create_schema(self, db: sqlite3.Connection) -> None:
-        relational.create_schema(db)
-        module = Path(__file__).parent
-        relational.execute_schema(db, module / "journal.sql")
-        relational.execute_schema(db, module.parent / "external_subscriptions" / "cache_schema.sql")
-        db.execute(
-            "INSERT INTO service_settings(id,key_fingerprint,public_token_salt) VALUES(1,?,?)",
-            (
-                self.cipher.fingerprint("storage-key-check/v1"),
-                self.cipher.encrypt(self._initial_salt) if self._initial_salt else None,
-            ),
-        )
-        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    def _verify_candidate(self, path: Path) -> None:
+        with self._open(path) as db:
+            self._verify_backup(db)
 
     @contextmanager
     def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -182,26 +187,31 @@ class ControlPlaneStore:
 
     def verify_backup(self) -> None:
         with self.connection() as db:
-            if (
-                db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
-                or db.execute("PRAGMA foreign_key_check").fetchone()
-            ):
-                raise StateValidationError(self.data_file, "database integrity check failed")
-            if not _head(db):
-                raise StateValidationError(self.data_file, "empty configuration history")
-            relational.read_state(db, self.cipher)
-            self._token_salt(db)
-            for table, column in (
-                ("service_settings", "telegram_token_ciphertext"),
-                ("subscription_feed_entry", "uri_ciphertext"),
-            ):
-                for (value,) in db.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL"):
-                    self.cipher.decrypt(value)
-            head = _head(db)
-            for (revision,) in db.execute("SELECT id FROM config_revision"):
-                saved_rows = self._snapshot_rows(db, revision)
-                if revision == head and saved_rows != relational.export_rows(db):
+            self._verify_backup(db)
+
+    def _verify_backup(self, db: sqlite3.Connection) -> None:
+        if (
+            db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+            or db.execute("PRAGMA foreign_key_check").fetchone()
+        ):
+            raise StateValidationError(self.data_file, "database integrity check failed")
+        head = _head(db)
+        if not head:
+            raise StateValidationError(self.data_file, "empty configuration history")
+        relational.read_state(db, self.cipher)
+        self._token_salt(db)
+        if db.execute("SELECT 1 FROM subscription_feed_entry WHERE typeof(uri) <> 'text' LIMIT 1").fetchone():
+            raise StateValidationError(self.data_file, "invalid cached subscription feed URI")
+        telegram_token = db.execute("SELECT telegram_token_ciphertext FROM service_settings").fetchone()[0]
+        if telegram_token is not None:
+            self.cipher.decrypt(telegram_token)
+        for (revision,) in db.execute("SELECT id FROM config_revision"):
+            saved_rows = self._snapshot_rows(db, revision)
+            if revision == head:
+                if saved_rows != relational.export_rows(db):
                     raise StateValidationError(self.data_file, "configuration differs from the published revision")
+            else:
+                self._snapshot_state(db, saved_rows)
 
     def online_backup(self, output: Path) -> None:
         if output.resolve() == self.data_file.resolve():
@@ -209,15 +219,24 @@ class ControlPlaneStore:
         fd, name = tempfile.mkstemp(dir=output.parent, prefix=".backup-")
         os.close(fd)
         try:
-            with self.connection() as db, closing(sqlite3.connect(name)) as destination:
-                db.backup(destination)
+            with (
+                directory_lock(self.data_file.parent, exclusive=False),
+                closing(migrations.connect(self.data_file)) as db,
+            ):
+                db.execute("BEGIN")
+                migrations.inspect_database(db, "control-plane")
+                migrations.check_key(db, self.cipher)
+                with closing(sqlite3.connect(name)) as destination:
+                    db.backup(destination)
             os.replace(name, output)
         finally:
             Path(name).unlink(missing_ok=True)
 
     def _token_salt(self, db: sqlite3.Connection) -> str | None:
-        encrypted = db.execute("SELECT public_token_salt FROM service_settings").fetchone()[0]
-        return self.cipher.decrypt(encrypted) if encrypted is not None else None
+        salt = db.execute("SELECT public_token_salt FROM service_settings").fetchone()[0]
+        if salt is None or isinstance(salt, str):
+            return salt
+        raise StateValidationError(self.data_file, "invalid public subscription token salt")
 
     @property
     def token_salt(self) -> str | None:
@@ -273,7 +292,7 @@ class ControlPlaneStore:
 
     def load_feeds(self) -> list[ExternalSubscriptionRecord]:
         with self.connection() as db:
-            return list(relational.read_feeds(db, self.cipher).values())
+            return list(relational.read_feeds(db).values())
 
     def load_inbounds(self) -> list[relational.InboundInfo]:
         with self.connection() as db:
@@ -306,9 +325,7 @@ class ControlPlaneStore:
             ).fetchone()
             if row is None:
                 raise StateValidationError(self.data_file, "configuration is missing")
-            state = relational.read_admin_configuration(
-                db, self.cipher, screen, client_id=client_id, inbound_id=inbound_id
-            )
+            state = relational.read_admin_configuration(db, screen, client_id=client_id, inbound_id=inbound_id)
             return _revision(row), state
 
     def snapshot(self) -> ConfigurationSnapshot:
@@ -322,11 +339,11 @@ class ControlPlaneStore:
 
     def _snapshot_rows(self, db: sqlite3.Connection, revision_id: int) -> relational.SnapshotRows:
         row = db.execute(
-            "SELECT snapshot_format,snapshot_ciphertext FROM config_revision WHERE id=?", (revision_id,)
+            "SELECT snapshot_format,snapshot_json FROM config_revision WHERE id=?", (revision_id,)
         ).fetchone()
         if row is None or row[0] != SNAPSHOT_FORMAT:
             raise StateValidationError(self.data_file, f"unknown revision or snapshot format: {revision_id}")
-        rows: relational.SnapshotRows = json.loads(self.cipher.decrypt(row[1]))
+        rows: relational.SnapshotRows = json.loads(row[1])
         return rows
 
     def read_revision(self, revision_id: int) -> ConfigurationSnapshot | None:
@@ -337,12 +354,15 @@ class ControlPlaneStore:
             if row is None:
                 return None
             rows = self._snapshot_rows(db, revision_id)
+            return ConfigurationSnapshot(_raw(self._snapshot_state(db, rows)), _revision(row))
+
+    def _snapshot_state(self, db: sqlite3.Connection, rows: relational.SnapshotRows) -> ControlPlaneState:
         with closing(sqlite3.connect(":memory:")) as history:
             history.row_factory = sqlite3.Row
             history.execute("PRAGMA foreign_keys=ON")
-            relational.create_schema(history)
+            relational.copy_catalog_schema(db, history)
             relational.import_rows(history, rows)
-            return ConfigurationSnapshot(_raw(relational.read_state(history, self.cipher)), _revision(row))
+            return relational.read_state(history, self.cipher)
 
     def list_revisions(
         self, *, before: int | None = None, limit: int | None = None, record: tuple[RecordKind, str] | None = None
@@ -377,16 +397,17 @@ class ControlPlaneStore:
             self._token_salt(db),
         )
         rows = relational.export_rows(db)
-        blob = self.cipher.encrypt(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+        snapshot = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
         db.execute(
-            "INSERT INTO config_revision VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO config_revision(id,created_at,actor,description,snapshot_format,snapshot_json,restored_from) "
+            "VALUES(?,?,?,?,?,?,?)",
             (
                 revision.id,
                 revision.created_at.isoformat(),
                 revision.actor,
                 revision.description,
                 SNAPSHOT_FORMAT,
-                blob,
+                snapshot,
                 restored_from,
             ),
         )
@@ -524,7 +545,7 @@ class ControlPlaneStore:
     ) -> ClientRecord:
         """Reserve the panel identity and public key before contacting any node."""
         with self.connection(write=True) as db:
-            existing = relational.read_client_for_telegram(db, telegram_id, self.cipher) if telegram_id else None
+            existing = relational.read_client_for_telegram(db, telegram_id) if telegram_id else None
             if existing and existing.sub_id:
                 return existing
             state = relational.read_state(db, self.cipher)

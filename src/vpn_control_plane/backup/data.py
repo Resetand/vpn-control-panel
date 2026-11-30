@@ -1,21 +1,20 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import sqlite3
 import tarfile
 from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 from cryptography.fernet import InvalidToken
 
 from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ConfigurationRevision, ControlPlaneStore
-from vpn_control_plane.data.files import fsync_directory
 from vpn_control_plane.data.migrate import restore_legacy_configuration
+from vpn_control_plane.db.locking import directory_lock
+from vpn_control_plane.db.migrations import candidate_file
 
 DATA_BACKUP_FILE_NAME = "vpn-control-plane.db"
 BACKUP_DATA_FILE_NAME = "control-plane.db"
@@ -61,19 +60,11 @@ def _restore_sqlite_backup(settings: Settings, source: BinaryIO) -> None:
             raise ValueError("target database must be stopped with no journal files or symbolic links")
 
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".restore-", dir=destination.parent) as directory:
-        candidate = Path(directory) / BACKUP_DATA_FILE_NAME
-        candidate.touch(mode=0o600)
+    with directory_lock(destination.parent, exclusive=True), candidate_file(destination) as candidate:
         with candidate.open("wb") as output:
             output.write(_SQLITE_HEADER)
             shutil.copyfileobj(source, output)
-            output.flush()
-            os.fsync(output.fileno())
         try:
-            restored = ControlPlaneStore.from_settings(settings, path=candidate)
-            restored.verify_ready()
-            restored.verify_backup()
+            ControlPlaneStore.from_settings(settings, path=candidate).migrate_schema(private_copy=True)
         except (InvalidToken, ValueError, sqlite3.Error) as exc:
             raise ValueError("could not verify the backup with the configured storage key") from exc
-        os.replace(candidate, destination)
-        fsync_directory(destination.parent)

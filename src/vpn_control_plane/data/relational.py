@@ -5,7 +5,6 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -47,20 +46,10 @@ _TABLE_KEYS = {
     "inbound_list": ("id",),
     "inbound_list_item": ("list_id", "inbound_id"),
 }
-_PROTECTED_PROFILE_FIELDS = {"profile_web_page_url", "support_url", "routing", "subscription_userinfo"}
-_BLOB_COLUMNS = {
-    "fingerprint",
-    "current_ciphertext",
-    "legacy_ciphertext",
-    "api_token_ciphertext",
-    "base_path_ciphertext",
-    "url_ciphertext",
-    "static_uri_ciphertext",
-    *{f"{name}_ciphertext" for name in _PROTECTED_PROFILE_FIELDS},
-}
+_BLOB_COLUMNS = {"fingerprint", "api_token_ciphertext"}
 
 _CLIENT_SELECT = """
-    SELECT c.*, current.current_ciphertext, legacy.legacy_ciphertext
+    SELECT c.*, current.current_token, legacy.legacy_token
     FROM client c
     JOIN client_subscription_key current ON current.client_id = c.id AND current.is_current = 1
     LEFT JOIN client_subscription_key legacy ON legacy.client_id = c.id AND legacy.is_legacy = 1
@@ -86,20 +75,14 @@ class InboundInfo:
     feed_name: str | None
 
 
-def create_schema(db: sqlite3.Connection) -> None:
-    execute_schema(db, Path(__file__).with_name("schema.sql"))
-
-
-def execute_schema(db: sqlite3.Connection, path: Path) -> None:
-    """Keep schema changes inside the caller's transaction, including multi-line statements."""
-    statement = ""
-    for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
-        statement += line
-        if sqlite3.complete_statement(statement):
-            db.execute(statement)
-            statement = ""
-    if statement.strip():
-        raise ValueError("incomplete configuration schema statement")
+def copy_catalog_schema(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
+    """Historical rows use the same schema as the migrated active catalog."""
+    for table, ddl in source.execute(
+        "SELECT tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('table','index','view') "
+        "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END"
+    ):
+        if table in _TABLE_KEYS or table == "v_inbound":
+            target.execute(ddl)
 
 
 def _table_rows(db: sqlite3.Connection, table: str) -> sqlite3.Cursor:
@@ -108,7 +91,7 @@ def _table_rows(db: sqlite3.Connection, table: str) -> sqlite3.Cursor:
 
 
 def export_rows(db: sqlite3.Connection) -> SnapshotRows:
-    """Return the complete configuration, with encrypted SQLite blobs encoded for JSON."""
+    """Return the complete configuration, with SQLite blobs encoded for JSON."""
     return {
         table: [
             {
@@ -142,7 +125,7 @@ def import_rows(db: sqlite3.Connection, snapshot: SnapshotRows) -> None:
             for name, value in row.items():
                 if value is not None and name in _BLOB_COLUMNS:
                     if not isinstance(value, str):
-                        raise ValueError(f"invalid configuration snapshot ciphertext for {table}.{name}")
+                        raise ValueError(f"invalid configuration snapshot blob for {table}.{name}")
                     decoded[name] = base64.b64decode(value, validate=True)
                 elif value is None or type(value) in (str, int):
                     decoded[name] = value
@@ -246,19 +229,17 @@ def _require_complete_configuration(db: sqlite3.Connection) -> None:
 class _StateRows:
     def __init__(self, current: Rows, cipher: Cipher) -> None:
         self.rows: Rows = {table: [] for table in _TABLE_KEYS}
-        self._current = {table: {_row_key(table, row): row for row in rows} for table, rows in current.items()}
+        self._node_tokens = {row["id"]: row["api_token_ciphertext"] for row in current["node"]}
         self._lists = {
             (row["subscription_id"], row["client_id"]): cast(str, row["id"]) for row in current["inbound_list"]
         }
         self._cipher = cipher
 
-    def _protect(self, table: str, key: Value, field: str, value: str | None) -> bytes | None:
-        if value is None:
-            return None
-        previous = self._current[table].get((key,), {}).get(field)
-        if isinstance(previous, bytes) and self._cipher.decrypt(previous) == value:
+    def _node_token_ciphertext(self, node: NodeRecord) -> bytes:
+        previous = self._node_tokens.get(node.id)
+        if isinstance(previous, bytes) and self._cipher.decrypt(previous) == node.api_token:
             return previous
-        return self._cipher.encrypt(value)
+        return self._cipher.encrypt(node.api_token)
 
     def write_catalog(self, state: ControlPlaneState) -> None:
         for position, feed in enumerate(state.external_subscriptions):
@@ -267,7 +248,7 @@ class _StateRows:
                 {
                     "id": feed_id,
                     "name": feed.name,
-                    "url_ciphertext": self._protect("subscription_feed", feed_id, "url_ciphertext", feed.url),
+                    "url": feed.url,
                     "update_interval": feed.update_interval,
                     "inbound_filter": feed.inbound_filter,
                     "display_order": position,
@@ -281,8 +262,8 @@ class _StateRows:
                     "id": node_id,
                     "host": node.host,
                     "port": node.port,
-                    "base_path_ciphertext": self._protect("node", node_id, "base_path_ciphertext", node.base_path),
-                    "api_token_ciphertext": self._protect("node", node_id, "api_token_ciphertext", node.api_token),
+                    "base_path": node.base_path,
+                    "api_token_ciphertext": self._node_token_ciphertext(node),
                     "scheme": node.scheme,
                     "label": node.label,
                     "xui_fallback_client_email": node.xui_fallback_client_email,
@@ -306,9 +287,7 @@ class _StateRows:
             self.rows["external_inbound"].append(
                 {
                     "id": external.id,
-                    "static_uri_ciphertext": self._protect(
-                        "external_inbound", external.id, "static_uri_ciphertext", external.uri
-                    ),
+                    "static_uri": external.uri,
                     "feed_id": external.feed_id,
                     "selector_kind": external.selector_kind,
                     "selector": external.selector,
@@ -328,17 +307,13 @@ class _StateRows:
 
     def write_subscriptions(self, state: ControlPlaneState) -> None:
         for position, (subscription_id, profile) in enumerate(state.subscription_types.items()):
-            fields = profile.model_dump(include=set(SubscriptionMetadata.model_fields))
-            for name in _PROTECTED_PROFILE_FIELDS:
-                column = f"{name}_ciphertext"
-                fields[column] = self._protect("subscription", subscription_id, column, fields.pop(name))
             self.rows["subscription"].append(
                 {
                     "id": subscription_id,
                     "code": profile.code,
                     "label": profile.label,
                     "display_order": position,
-                    **fields,
+                    **profile.model_dump(include=set(SubscriptionMetadata.model_fields)),
                 }
             )
             self._write_list(subscription_id, None, profile.inbound_ids)
@@ -376,18 +351,8 @@ class _StateRows:
                     "is_current": "current" in token_roles,
                     "is_legacy": "legacy" in token_roles,
                     "is_public": "public" in token_roles,
-                    "current_ciphertext": self._protect(
-                        "client_subscription_key",
-                        fingerprint,
-                        "current_ciphertext",
-                        client.sub_id if "current" in token_roles else None,
-                    ),
-                    "legacy_ciphertext": self._protect(
-                        "client_subscription_key",
-                        fingerprint,
-                        "legacy_ciphertext",
-                        client.legacy_sub_id if "legacy" in token_roles else None,
-                    ),
+                    "current_token": client.sub_id if "current" in token_roles else None,
+                    "legacy_token": client.legacy_sub_id if "legacy" in token_roles else None,
                 }
             )
 
@@ -412,16 +377,16 @@ def read_state(db: sqlite3.Connection, cipher: Cipher) -> ControlPlaneState:
     """Reconstruct a complete domain configuration from the current relational rows."""
     assignments = _read_assignments(db)
     profiles = {
-        row["id"]: _profile(row, assignments[None][row["id"]], cipher)
+        row["id"]: _profile(row, assignments[None][row["id"]])
         for row in db.execute("SELECT * FROM subscription ORDER BY display_order, id")
     }
     inbounds = list(db.execute("SELECT * FROM v_inbound ORDER BY display_order, id"))
     return ControlPlaneState(
         subscriptionTypes=profiles,
         nodes=_nodes(db.execute("SELECT * FROM node ORDER BY display_order, id"), inbounds, cipher),
-        externalInbounds=_external_inbounds(inbounds, cipher),
-        externalSubscriptions=list(read_feeds(db, cipher).values()),
-        clients=_clients(db, assignments, cipher),
+        externalInbounds=_external_inbounds(inbounds),
+        externalSubscriptions=list(read_feeds(db).values()),
+        clients=_clients(db, assignments),
     )
 
 
@@ -438,15 +403,13 @@ def read_nodes(db: sqlite3.Connection, cipher: Cipher) -> list[NodeRecord]:
     return _nodes(db.execute("SELECT * FROM node ORDER BY display_order, id"), inbounds, cipher)
 
 
-def read_feeds(
-    db: sqlite3.Connection, cipher: Cipher, *, feed_id: str | None = None
-) -> dict[str, ExternalSubscriptionRecord]:
+def read_feeds(db: sqlite3.Connection, *, feed_id: str | None = None) -> dict[str, ExternalSubscriptionRecord]:
     rows = (
         db.execute("SELECT * FROM subscription_feed WHERE id = ?", (feed_id,))
         if feed_id is not None
         else db.execute("SELECT * FROM subscription_feed ORDER BY display_order, id")
     )
-    return {row["id"]: _feed(row, cipher) for row in rows}
+    return {row["id"]: _feed(row) for row in rows}
 
 
 def read_inbounds(db: sqlite3.Connection, *, inbound_id: str | None = None) -> list[InboundInfo]:
@@ -480,22 +443,20 @@ def read_inbounds(db: sqlite3.Connection, *, inbound_id: str | None = None) -> l
     ]
 
 
-def read_client(db: sqlite3.Connection, client_id: str, cipher: Cipher) -> ClientRecord | None:
-    return _read_client_matching(db, "id", client_id, cipher)
+def read_client(db: sqlite3.Connection, client_id: str) -> ClientRecord | None:
+    return _read_client_matching(db, "id", client_id)
 
 
-def read_client_for_telegram(db: sqlite3.Connection, telegram_id: str, cipher: Cipher) -> ClientRecord | None:
-    return _read_client_matching(db, "telegram_id", telegram_id, cipher)
+def read_client_for_telegram(db: sqlite3.Connection, telegram_id: str) -> ClientRecord | None:
+    return _read_client_matching(db, "telegram_id", telegram_id)
 
 
-def _read_client_matching(
-    db: sqlite3.Connection, key: Literal["id", "telegram_id"], value: str, cipher: Cipher
-) -> ClientRecord | None:
+def _read_client_matching(db: sqlite3.Connection, key: Literal["id", "telegram_id"], value: str) -> ClientRecord | None:
     row = db.execute(f"{_CLIENT_SELECT} WHERE c.{key} = ?", (value,)).fetchone()
     if row is None:
         return None
     overrides = _read_assignments(db, client_id=row["id"]).get(row["id"], {})
-    return _client(row, overrides, cipher)
+    return _client(row, overrides)
 
 
 def read_subscription(
@@ -533,7 +494,7 @@ def _subscription(
         {"value": value, "client_id": row["id"]},
     ).fetchone()
     if profile is None:
-        client = _client(row, {}, cipher)
+        client = _client(row, {})
         return SubscriptionConfiguration(subscriptionTypes={}, clients=[client]), client
 
     list_id = profile["list_id"]
@@ -573,12 +534,12 @@ def _subscription(
     subscription_id = profile["id"]
     inbound_ids = [inbound["id"] for inbound in inbounds]
     personal = profile["list_client_id"] is not None
-    client = _client(row, {subscription_id: inbound_ids} if personal else {}, cipher)
+    client = _client(row, {subscription_id: inbound_ids} if personal else {})
     state = SubscriptionConfiguration(
-        subscriptionTypes={subscription_id: _profile(profile, [] if personal else inbound_ids, cipher)},
+        subscriptionTypes={subscription_id: _profile(profile, [] if personal else inbound_ids)},
         nodes=_nodes(node_rows, inbounds, cipher),
-        externalInbounds=_external_inbounds(inbounds, cipher),
-        externalSubscriptions=[_feed(feed, cipher) for feed in feed_rows],
+        externalInbounds=_external_inbounds(inbounds),
+        externalSubscriptions=[_feed(feed) for feed in feed_rows],
         clients=[client],
     )
     return state, client
@@ -616,12 +577,11 @@ def read_client_targets(
         node_id = inbound["node_id"]
         target_ids.setdefault(node_id, {})[inbound["xui_inbound_id"]] = None
     overrides = _read_assignments(db, client_id=row["id"]).get(row["id"], {})
-    return _client(row, overrides, cipher), [(nodes_by_id[node_id], list(ids)) for node_id, ids in target_ids.items()]
+    return _client(row, overrides), [(nodes_by_id[node_id], list(ids)) for node_id, ids in target_ids.items()]
 
 
 def read_admin_configuration(
     db: sqlite3.Connection,
-    cipher: Cipher,
     screen: AdminScreen,
     *,
     client_id: str | None = None,
@@ -638,7 +598,7 @@ def read_admin_configuration(
         )
         nodes, externals = _catalog_labels(read_inbounds(db, inbound_id=inbound_id) if inbound_id is not None else [])
         return AdminConfiguration(
-            clients=[] if client is None else [_client(client, {}, None)],
+            clients=[] if client is None else [_client(client, {}, include_tokens=False)],
             nodes=nodes,
             externalInbounds=externals,
             subscriptionTypes={},
@@ -649,11 +609,11 @@ def read_admin_configuration(
     clients: list[ClientRecord] = []
     if screen in ("clients", "catalog"):
         clients = [
-            _client(row, assignments.get(row["id"], {}), None)
+            _client(row, assignments.get(row["id"], {}), include_tokens=False)
             for row in db.execute("SELECT id, xui_email, telegram_id, comment FROM client ORDER BY display_order, id")
         ]
     elif screen == "client" and client_id is not None:
-        client = read_client(db, client_id, cipher)
+        client = read_client(db, client_id)
         if client is not None:
             clients = [client]
 
@@ -664,7 +624,7 @@ def read_admin_configuration(
     )
     common = assignments.get(None, {})
     subscription_types = {
-        row["id"]: _profile(row, common[row["id"]], cipher)
+        row["id"]: _profile(row, common[row["id"]])
         if screen == "subscription"
         else SubscriptionType(code=row["code"], label=row["label"], inboundIds=common[row["id"]])
         for row in profiles
@@ -676,7 +636,7 @@ def read_admin_configuration(
             db.execute(
                 """
             SELECT v.id, v.label, v.critical, v.outage, v.node_id, v.xui_inbound_id,
-                   v.xui_fallback_client_email, v.feed_id, v.selector_kind, v.selector
+                   v.xui_fallback_client_email, v.static_uri, v.feed_id, v.selector_kind, v.selector
             FROM v_inbound v
             ORDER BY v.display_order, v.id
             """
@@ -684,15 +644,13 @@ def read_admin_configuration(
         )
         node_rows = db.execute(
             """
-            SELECT id, host, port, base_path_ciphertext, scheme, label, xui_fallback_client_email
+            SELECT id, host, port, base_path, scheme, label, xui_fallback_client_email
             FROM node ORDER BY display_order, id
             """
         )
-        nodes = [
-            NodeInfo.model_validate(fields) for fields in _node_fields(node_rows, rows, cipher, include_token=False)
-        ]
-        externals = [ExternalInboundInfo.model_validate(fields) for fields in _external_fields(rows, None)]
-        feeds = list(read_feeds(db, cipher).values())
+        nodes = [NodeInfo.model_validate(fields) for fields in _node_fields(node_rows, rows)]
+        externals = [ExternalInboundInfo.model_validate(fields) for fields in _external_fields(rows)]
+        feeds = list(read_feeds(db).values())
     else:
         nodes, externals = _catalog_labels(read_inbounds(db) if screen != "clients" else [])
 
@@ -748,32 +706,27 @@ def _read_assignments(
     return assignments
 
 
-def _clients(
-    db: sqlite3.Connection, assignments: Mapping[str | None, dict[str, list[str]]], cipher: Cipher
-) -> list[ClientRecord]:
+def _clients(db: sqlite3.Connection, assignments: Mapping[str | None, dict[str, list[str]]]) -> list[ClientRecord]:
     return [
-        _client(row, assignments.get(row["id"], {}), cipher)
+        _client(row, assignments.get(row["id"], {}))
         for row in db.execute(f"{_CLIENT_SELECT} ORDER BY c.display_order, c.id")
     ]
 
 
-def _client(row: sqlite3.Row, overrides: dict[str, list[str]], cipher: Cipher | None) -> ClientRecord:
+def _client(row: sqlite3.Row, overrides: dict[str, list[str]], *, include_tokens: bool = True) -> ClientRecord:
     return ClientRecord(
         id=row["id"],
         xuiEmail=row["xui_email"],
         telegramId=row["telegram_id"],
         comment=row["comment"],
-        subId=_decrypt(row["current_ciphertext"], cipher) if cipher is not None else None,
-        legacySubId=_decrypt(row["legacy_ciphertext"], cipher) if cipher is not None else None,
+        subId=row["current_token"] if include_tokens else None,
+        legacySubId=row["legacy_token"] if include_tokens else None,
         subscriptionInbounds=overrides,
     )
 
 
-def _profile(row: sqlite3.Row, inbound_ids: list[str], cipher: Cipher) -> SubscriptionType:
-    fields = {
-        field: _decrypt(row[f"{field}_ciphertext"], cipher) if field in _PROTECTED_PROFILE_FIELDS else row[field]
-        for field in SubscriptionMetadata.model_fields
-    }
+def _profile(row: sqlite3.Row, inbound_ids: list[str]) -> SubscriptionType:
+    fields = {field: row[field] for field in SubscriptionMetadata.model_fields}
     return SubscriptionType.model_validate(
         {"code": row["code"], "label": row["label"], "inbound_ids": inbound_ids, **fields}
     )
@@ -784,7 +737,7 @@ def _nodes(rows: sqlite3.Cursor, inbounds: Sequence[sqlite3.Row], cipher: Cipher
 
 
 def _node_fields(
-    rows: sqlite3.Cursor, inbounds: Sequence[sqlite3.Row], cipher: Cipher, *, include_token: bool = True
+    rows: sqlite3.Cursor, inbounds: Sequence[sqlite3.Row], cipher: Cipher | None = None
 ) -> Iterator[dict[str, Any]]:
     by_node: dict[str, list[NodeInboundRecord]] = defaultdict(list)
     for inbound in inbounds:
@@ -804,47 +757,42 @@ def _node_fields(
             "id": row["id"],
             "host": row["host"],
             "port": row["port"],
-            "base_path": cipher.decrypt(row["base_path_ciphertext"]),
+            "base_path": row["base_path"],
             "scheme": row["scheme"],
             "label": row["label"],
             "xui_fallback_client_email": row["xui_fallback_client_email"],
             "inbounds": by_node[row["id"]],
         }
-        if include_token:
+        if cipher is not None:
             fields["api_token"] = cipher.decrypt(row["api_token_ciphertext"])
         yield fields
 
 
-def _external_inbounds(inbounds: Sequence[sqlite3.Row], cipher: Cipher) -> list[ExternalInboundRecord]:
-    return [ExternalInboundRecord.model_validate(fields) for fields in _external_fields(inbounds, cipher)]
+def _external_inbounds(inbounds: Sequence[sqlite3.Row]) -> list[ExternalInboundRecord]:
+    return [ExternalInboundRecord.model_validate(fields) for fields in _external_fields(inbounds)]
 
 
-def _external_fields(inbounds: Sequence[sqlite3.Row], cipher: Cipher | None) -> Iterator[dict[str, Any]]:
+def _external_fields(inbounds: Sequence[sqlite3.Row]) -> Iterator[dict[str, Any]]:
     for row in inbounds:
         if row["node_id"] is not None:
             continue
-        fields = {
+        yield {
             "id": row["id"],
             "label": row["label"],
             "critical": bool(row["critical"]),
             "outage": bool(row["outage"]),
+            "uri": row["static_uri"],
+            "feed_id": row["feed_id"],
+            "selector_kind": row["selector_kind"],
+            "selector": row["selector"],
         }
-        if row["feed_id"] is not None:
-            fields.update(feed_id=row["feed_id"], selector_kind=row["selector_kind"], selector=row["selector"])
-        elif cipher is not None:
-            fields["uri"] = cipher.decrypt(row["static_uri_ciphertext"])
-        yield fields
 
 
-def _feed(row: sqlite3.Row, cipher: Cipher) -> ExternalSubscriptionRecord:
+def _feed(row: sqlite3.Row) -> ExternalSubscriptionRecord:
     return ExternalSubscriptionRecord(
         id=row["id"],
         name=row["name"],
-        url=cipher.decrypt(row["url_ciphertext"]),
+        url=row["url"],
         updateInterval=row["update_interval"],
         inboundFilter=row["inbound_filter"],
     )
-
-
-def _decrypt(blob: bytes | None, cipher: Cipher) -> str | None:
-    return None if blob is None else cipher.decrypt(blob)

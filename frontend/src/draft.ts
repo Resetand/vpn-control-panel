@@ -155,14 +155,14 @@ export function showPendingAdditions(
     } else if (change.kind === "create-provider") {
       const { id, data } = change;
       if (config.externalSubscriptions.some((provider) => provider.id === id)) continue;
-      const { name, updateInterval, inboundFilter } = data;
+      const { name, url, updateInterval, inboundFilter } = data;
       if (name === undefined || updateInterval === undefined) continue;
-      config.externalSubscriptions.push({ id, name, updateInterval, inboundFilter });
+      config.externalSubscriptions.push({ id, name, url, updateInterval, inboundFilter });
     } else if (change.kind === "create-inbound") {
       const { id, data } = change;
       if (config.externalInbounds.some((inbound) => inbound.id === id) ||
           config.nodes.some((node) => node.inbounds.some((inbound) => inbound.id === id))) continue;
-      const { nodeId, label, critical, outage, xuiInboundId, xuiFallbackClientEmail, feedId, selectorKind, selector } = data;
+      const { nodeId, label, critical, outage, xuiInboundId, xuiFallbackClientEmail, feedId, selectorKind, selector, uri } = data;
       if (label === undefined) continue;
       const inbound = { id, label, critical, outage };
       if (nodeId && xuiInboundId !== undefined) {
@@ -174,7 +174,7 @@ export function showPendingAdditions(
       } else if (feedId && selectorKind && selector !== undefined) {
         config.externalInbounds.push({ ...inbound, feedId, selectorKind, selector });
       } else if (!nodeId) {
-        config.externalInbounds.push(inbound);
+        config.externalInbounds.push({ ...inbound, uri });
       }
     }
   }

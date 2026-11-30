@@ -100,12 +100,12 @@ def test_full_restore_recovers_historical_identity_even_if_content_matches(tmp_p
 @pytest.mark.parametrize(
     "corrupt",
     [
-        "UPDATE config_revision SET snapshot_ciphertext=x'00' WHERE id=1",
+        "UPDATE config_revision SET snapshot_json='{}' WHERE id=1",
         "UPDATE service_settings SET telegram_token_ciphertext=x'00'",
         "UPDATE service_settings SET public_token_salt=x'00'",
     ],
 )
-def test_damaged_encrypted_fields_in_backup_fail_before_replacement(tmp_path: Path, corrupt: str) -> None:
+def test_damaged_backup_fails_before_replacement(tmp_path: Path, corrupt: str) -> None:
     import sqlite3
 
     from vpn_control_plane.backup.data import restore_data_backup
@@ -118,6 +118,7 @@ def test_damaged_encrypted_fields_in_backup_fail_before_replacement(tmp_path: Pa
     copy = tmp_path / "copy.db"
     live.online_backup(copy)
     with sqlite3.connect(copy) as db:
+        db.execute("PRAGMA ignore_check_constraints=ON")
         db.execute(corrupt)
     original = live.data_file.read_bytes()
     settings = Settings.model_validate({"VPN_DATA_FILE": live.data_file, "VPN_TELEGRAM_ADMIN_IDS": "1"})

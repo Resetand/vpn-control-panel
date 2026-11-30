@@ -42,6 +42,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS client_subscription_key_public
 
 CREATE TABLE IF NOT EXISTS node (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id) = 36),
+    public_id INTEGER NOT NULL UNIQUE CHECK(public_id > 0),
     host TEXT NOT NULL CHECK(length(host) > 0),
     port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
     base_path_ciphertext BLOB NOT NULL,
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS subscription_feed (
 
 CREATE TABLE IF NOT EXISTS inbound (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id) = 36),
+    tag TEXT NOT NULL UNIQUE CHECK(length(tag) > 0),
     label TEXT NOT NULL UNIQUE CHECK(length(label) > 0),
     critical INTEGER NOT NULL CHECK(critical IN (0, 1)),
     outage INTEGER NOT NULL CHECK(outage IN (0, 1))
@@ -123,3 +125,61 @@ SELECT i.*, n.node_id, n.xui_inbound_id, n.xui_fallback_client_email,
 FROM inbound i
 LEFT JOIN node_inbound n ON n.id = i.id
 LEFT JOIN external_inbound e ON e.id = i.id;
+
+CREATE TABLE service_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    key_fingerprint BLOB NOT NULL,
+    public_token_salt BLOB,
+    telegram_token_ciphertext BLOB,
+    backup_token_fingerprint BLOB
+);
+CREATE TABLE config_revision (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    description TEXT NOT NULL,
+    snapshot_format INTEGER NOT NULL,
+    snapshot_ciphertext BLOB NOT NULL,
+    restored_from INTEGER REFERENCES config_revision
+);
+CREATE TABLE config_revision_change (
+    kind TEXT NOT NULL,
+    identity BLOB NOT NULL,
+    revision_id INTEGER NOT NULL REFERENCES config_revision,
+    PRIMARY KEY (kind, identity, revision_id)
+) WITHOUT ROWID;
+CREATE TABLE config_apply_attempt (
+    id INTEGER PRIMARY KEY,
+    revision_id INTEGER NOT NULL REFERENCES config_revision,
+    started_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('unverified','complete','partial'))
+);
+CREATE INDEX apply_by_revision ON config_apply_attempt(revision_id,id);
+CREATE TABLE config_apply_result (
+    attempt_id INTEGER NOT NULL REFERENCES config_apply_attempt,
+    position INTEGER NOT NULL,
+    result_json TEXT NOT NULL,
+    PRIMARY KEY (attempt_id, position)
+) WITHOUT ROWID;
+
+CREATE TABLE subscription_feed_cache (
+    feed_id TEXT NOT NULL,
+    source_fingerprint BLOB NOT NULL,
+    refreshed_at TEXT NOT NULL,
+    PRIMARY KEY (feed_id, source_fingerprint)
+) WITHOUT ROWID;
+
+CREATE TABLE subscription_feed_entry (
+    feed_id TEXT NOT NULL,
+    source_fingerprint BLOB NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    slug TEXT NOT NULL,
+    label TEXT NOT NULL,
+    uri_ciphertext BLOB NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (feed_id, source_fingerprint, position),
+    FOREIGN KEY (feed_id, source_fingerprint)
+        REFERENCES subscription_feed_cache (feed_id, source_fingerprint) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+PRAGMA user_version=1;

@@ -16,7 +16,6 @@ import {
   Tabs,
   Text,
   TextInput,
-  Textarea,
   ThemeIcon,
   Title,
 } from "@mantine/core";
@@ -1042,7 +1041,7 @@ function ProviderForm({
     );
   const initial = {
     name: provider?.name ?? "",
-    url: "",
+    url: provider?.url ?? "",
     interval: (provider?.updateInterval ?? 60) as number | string,
     filter: provider?.inboundFilter ?? "",
   };
@@ -1056,12 +1055,12 @@ function ProviderForm({
       occupied(name) ||
       typeof interval !== "number" ||
       interval < 1 ||
-      (!url.trim() && !provider)
+      !url.trim()
     )
       return undefined;
     return {
       name: !provider || edits.name !== undefined ? name.trim() : undefined,
-      url: url.trim() || undefined,
+      url: !provider || edits.url !== undefined ? url.trim() : undefined,
       updateInterval:
         !provider || edits.interval !== undefined ? interval : undefined,
       inboundFilter: edits.filter !== undefined ? filter || null : undefined,
@@ -1101,20 +1100,15 @@ function ProviderForm({
             allowDecimal={false}
             required
           />
-          <PasswordInput
+          <TextInput
             label="Ссылка подписки"
+            inputMode="url"
             value={url}
             onChange={(event) =>
               form.update({ url: event.currentTarget.value })
             }
-            required={!provider}
+            required
             autoComplete="off"
-            description={
-              provider ? "Пустое поле сохраняет текущий URL." : undefined
-            }
-            visibilityToggleButtonProps={{
-              "aria-label": "Показать или скрыть URL",
-            }}
           />
           <TextInput
             label="Фильтр (regex)"
@@ -1192,7 +1186,7 @@ function InboundForm({
   nodeId?: string;
   close: () => void;
 }) {
-  const { state, live } = useAdmin();
+  const { state } = useAdmin();
   const existing = inbound?.record;
   const origin = inbound?.node;
   const reference = existing && "feedId" in existing && existing.feedId ? existing : undefined;
@@ -1204,9 +1198,7 @@ function InboundForm({
       ({ record }) => record.id !== existing?.id && record.label === label.trim(),
     );
   const creation = useCreation("inbound", existing?.id);
-  const hasStaticLink = creation
-    ? Boolean(creation.data.uri)
-    : live.config.externalInbounds.some(({ id, feedId }) => id === existing?.id && !feedId);
+  const staticUri = existing && "uri" in existing ? existing.uri : undefined;
   const initial = {
     type: initialType,
     label: existing?.label ?? "",
@@ -1216,7 +1208,7 @@ function InboundForm({
       existing && "xuiFallbackClientEmail" in existing
         ? (existing.xuiFallbackClientEmail ?? "")
         : "",
-    uri: "",
+    uri: (creation ? creation.data.uri : staticUri) ?? "",
     critical: existing?.critical ?? false,
     outage: existing?.outage ?? false,
     feedId: reference?.feedId ?? "",
@@ -1245,8 +1237,12 @@ function InboundForm({
       };
     }
     if (type === "static") {
-      if (!uri.trim() && !hasStaticLink) return undefined;
-      return { ...base, nodeId: sourceEdited ? null : undefined, uri: uri.trim() || undefined };
+      if (!uri.trim()) return undefined;
+      return {
+        ...base,
+        nodeId: sourceEdited ? null : undefined,
+        uri: sourceEdited || edits.uri !== undefined ? uri.trim() : undefined,
+      };
     }
     const selector = selectorKind === "slug" ? values.slug : values.rule.trim();
     if (!feedId || !selector) return undefined;
@@ -1331,7 +1327,13 @@ function InboundForm({
           label="Источник подключения"
           value={type}
           allowDeselect={false}
-          onChange={(value) => form.update({ type: value === "node" || value === "static" || value === "provider" ? value : initialType })}
+          onChange={(value) => {
+            if (value !== "node" && value !== "static" && value !== "provider") return;
+            if (value === type) return;
+            // A preview of another source no longer has the saved static link.
+            const previousStatic = !creation && type === "static" ? { uri } : {};
+            form.update({ type: value, ...previousStatic });
+          }}
           data={[
             { value: "node", label: "Узел 3x-ui" },
             { value: "static", label: "Статическая ссылка" },
@@ -1394,19 +1396,16 @@ function InboundForm({
           </>
         )}
         {type === "static" && (
-          <Textarea
+          <TextInput
             label="Ссылка подключения"
+            inputMode="url"
             placeholder="vless://…"
             value={uri}
             onChange={(event) =>
               form.update({ uri: event.currentTarget.value })
             }
-            required={!hasStaticLink}
-            description={
-              hasStaticLink ? "Пустое поле сохраняет текущую ссылку." : undefined
-            }
+            required
             autoComplete="off"
-            minRows={2}
           />
         )}
         {type === "provider" && (

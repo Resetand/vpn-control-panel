@@ -212,7 +212,7 @@ def test_delivery_selects_only_requested_type_and_distinguishes_empty_override(t
 
 def test_change_and_restore_actual_subscription(panel: TestClient) -> None:
     initial = panel.get("/admin/api/state").json()
-    assert "uri" not in initial["config"]["externalInbounds"][0]
+    assert initial["config"]["externalInbounds"][0]["uri"] == "ss://private-a"
     assert "subId" not in initial["config"]["clients"][0]
     edit = {"revision": initial["revision"], "kind": "delete-inbound", "id": A_ID, "replacement": B_ID}
     preview = _preview(panel, edit).json()
@@ -786,6 +786,24 @@ def test_draft_merges_unrelated_registration_and_rejects_conflicting_write(panel
     assert store.load_state().clients[0].comment == "Kitchen"
 
 
+def test_static_link_update_replays_and_rejects_a_stale_replacement(panel: TestClient, tmp_path: Path) -> None:
+    store = ControlPlaneStore(tmp_path / "control-plane.db")
+    initial = store.snapshot().revision.id
+    uri = "vpn://synthetic-update"
+    draft = {"kind": "inbound", "id": A_ID, "data": {"uri": uri}, "revision": initial}
+    store.update_subscription("announce", "Concurrent announcement", actor="Telegram", description="Announcement")
+
+    saved = _command(panel, draft).raise_for_status().json()["revision"]
+
+    assert _command(panel, draft).raise_for_status().json()["revision"] == saved
+    assert _command(panel, {**draft, "data": {"uri": "ss://synthetic-stale"}}).status_code == 409
+    state = store.load_state()
+    assert next(row for row in state.external_inbounds if row.id == A_ID).uri == uri
+    assert state.subscription_types[DEFAULT_ID].announce == "Concurrent announcement"
+    history = panel.get(f"/admin/api/history/{saved}", params={"inboundId": A_ID}).raise_for_status().json()
+    assert history["changes"] == [{"path": ["externalInbounds", A_ID, "uri"], "before": "••••", "after": "••••"}]
+
+
 def test_draft_rejects_changed_inherited_assignment_even_with_same_affected_client(panel: TestClient) -> None:
     baseline = panel.get("/admin/api/state").json()["revision"]
     draft = {
@@ -1188,7 +1206,7 @@ def test_stale_draft_cannot_edit_recreated_inbound_with_same_label(panel: TestCl
     assert panel.get("/admin/api/state", params={"screen": "inbound", "inboundId": old_id}).status_code == 404
     current = panel.get("/admin/api/state").raise_for_status().json()
     assert [row for row in current["config"]["externalInbounds"] if row["label"] == "Original"] == [
-        {"id": new_id, "label": "Original"},
+        {"id": new_id, **data},
     ]
 
 

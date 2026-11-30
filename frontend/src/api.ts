@@ -37,6 +37,7 @@ export interface Node {
 export interface Provider {
   id: string;
   name: string;
+  url?: string;
   updateInterval: number;
   inboundFilter?: string | null;
 }
@@ -110,9 +111,7 @@ export type NodeData = Partial<Omit<Node, "id" | "inbounds">> & {
   apiToken?: string;
 };
 
-export type ProviderData = Partial<Omit<Provider, "id">> & {
-  url?: string;
-};
+export type ProviderData = Partial<Omit<Provider, "id">>;
 
 export type InboundData = Partial<Omit<Inbound, "id"> & FeedSelector> & {
   nodeId?: string | null;

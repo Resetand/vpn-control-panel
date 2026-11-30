@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, ConfigDict, Field
 
 from vpn_control_plane.data.models import (
@@ -57,7 +56,7 @@ class ResolvedInboundsStore:
 
     def sources(self) -> list[FeedSource]:
         with self._store.connection() as db:
-            subscriptions = read_feeds(db, self._store.cipher)
+            subscriptions = read_feeds(db)
             keys = [(feed_id, self._fingerprint(subscription)) for feed_id, subscription in subscriptions.items()]
             if not keys:
                 return []
@@ -81,9 +80,8 @@ class ResolvedInboundsStore:
         for feed_id, rows in self._load_entries(subscriptions, include_uri=True).items():
             entries = resolved[feed_id] = []
             for row in rows:
-                try:
-                    uri = self._store.cipher.decrypt(row["uri_ciphertext"])
-                except InvalidToken:
+                uri = row["uri"]
+                if not isinstance(uri, str):
                     logger.warning("Skipping unreadable cached connection in feed %s (entry %s)", feed_id, row["slug"])
                     continue
                 entries.append(
@@ -108,7 +106,7 @@ class ResolvedInboundsStore:
         if not subscriptions:
             return {}
         placeholders = ",".join("(?, ?)" for _ in subscriptions)
-        uri = ", entry.uri_ciphertext" if include_uri else ""
+        uri = ", entry.uri" if include_uri else ""
         with self._store.connection() as db:
             rows = db.execute(
                 f"""WITH requested(feed_id, fingerprint) AS (VALUES {placeholders})
@@ -138,13 +136,13 @@ class ResolvedInboundsStore:
                 position,
                 entry.slug,
                 entry.label,
-                self._store.cipher.encrypt(entry.uri),
+                entry.uri,
                 entry.updated_at,
             )
             for position, entry in enumerate(entries)
         ]
         with self._store.connection(write=True) as db:
-            live = read_feeds(db, self._store.cipher, feed_id=source.id).get(source.id)
+            live = read_feeds(db, feed_id=source.id).get(source.id)
             if live is None or self._fingerprint(live) != fingerprint:
                 return False
             latest = db.execute(
@@ -161,7 +159,7 @@ class ResolvedInboundsStore:
             )
             db.executemany(
                 """INSERT INTO subscription_feed_entry
-                   (feed_id, source_fingerprint, position, slug, label, uri_ciphertext, updated_at)
+                   (feed_id, source_fingerprint, position, slug, label, uri, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 prepared,
             )

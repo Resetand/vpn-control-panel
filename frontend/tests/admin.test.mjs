@@ -812,7 +812,7 @@ for (const [initialSource, replacement] of [['static', 'feed'], ['feed', 'static
       assert.equal(path, '/draft/preview');
       [latest] = data.changes;
       const projected = structuredClone(published);
-      const { uri: _, nodeId: __, ...publicFields } = latest.data;
+      const { nodeId: _, ...publicFields } = latest.data;
       projected.config.externalInbounds.push({ id: latest.id, ...publicFields });
       if (replacement === 'feed' && latest.data.feedId) {
         return new Promise(resolve => { finishFeedPreview = () => resolve(Response.json(preview(projected))); });
@@ -841,8 +841,57 @@ for (const [initialSource, replacement] of [['static', 'feed'], ['feed', 'static
     }));
     if (finishFeedPreview) {
       await chooseOption('Источник подключения', sources.static.name);
-      assert.equal(field('Ссылка подключения').required, true);
+      assert.equal(field('Ссылка подключения').value, '');
       await react.act(async () => finishFeedPreview());
     }
+  });
+}
+
+for (const { kind, section, id, link, alias, before, after, edit } of [
+  {
+    kind: 'provider', section: 'externalSubscriptions', id: feedId, link: 'Ссылка подписки',
+    alias: 'url', before: 'https://upstream.example/old?token=demo', after: 'https://upstream.example/new?token=demo',
+    edit: { field: 'Имя источника', value: 'Новое имя', patch: { name: 'Новое имя' } },
+  },
+  {
+    kind: 'inbound', section: 'externalInbounds', id: inboundA, link: 'Ссылка подключения',
+    alias: 'uri', before: 'vless://old@example.test?type=tcp#demo', after: 'vpn://new-data',
+    edit: { field: 'Название в каталоге', value: 'Новое имя', patch: { label: 'Новое имя' } },
+  },
+]) {
+  test(`the saved ${kind} link is visible and is only sent on edit`, async () => {
+    const published = state();
+    published.config.externalSubscriptions = [{ id: feedId, name: 'Провайдер', updateInterval: 60 }];
+    Object.assign(published.config[section][0], { [alias]: before });
+    let latest;
+    mockApi((path, data) => {
+      if (path === '/state') return Response.json(published);
+      assert.equal(path, '/draft/preview');
+      [latest] = data.changes;
+      const projected = structuredClone(published);
+      Object.assign(projected.config[section][0], latest.data);
+      return Response.json(preview(projected));
+    });
+
+    await render(react.createElement(App), kind === 'provider' ? '/catalog?tab=providers' : '/catalog');
+    const row = await waitFor(() => {
+      const title = kind === 'provider' ? 'Провайдер' : 'Узел А';
+      const element = [...document.querySelectorAll('.catalog-row')].find(item => item.textContent.includes(title));
+      assert.ok(element);
+      return element;
+    });
+    await react.act(async () => button('Изменить', row).click());
+    assert.notEqual(field(link).type, 'password');
+    assert.equal(field(link).value, before);
+    await fill(edit.field, edit.value);
+    await waitFor(() => assert.deepEqual(latest, { kind, id, data: edit.patch }));
+    await fill(link, after);
+    await waitFor(() => assert.deepEqual(latest, { kind, id, data: { ...edit.patch, [alias]: after } }));
+    await react.act(async () => button('Готово').click());
+    await react.act(async () => {
+      const edited = [...document.querySelectorAll('.catalog-row')].find(item => item.textContent.includes(edit.value));
+      button('Изменить', edited).click();
+    });
+    assert.equal(field(link).value, after);
   });
 }

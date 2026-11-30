@@ -1,8 +1,10 @@
-.PHONY: init init-data restore-data backup-data backup-secrets service-credentials sync resolve-external-subscriptions start restart stop logs build test lint format typecheck clean
+.PHONY: db-new db-status db-migrate init init-data restore-data backup-data backup-secrets service-credentials sync resolve-external-subscriptions start restart stop logs build test lint format typecheck clean
 
 COMPOSE ?= docker compose
 ENV_FILE ?= .env
 BACKUP ?=
+DB ?= control-plane
+export DB NAME
 DRY_RUN ?=
 SYNC_FLAGS := $(if $(DRY_RUN),--dry-run,)
 COMPOSE_CMD = $(COMPOSE) --env-file "$(ENV_FILE)"
@@ -21,11 +23,22 @@ $(ENV_FILE):
 init-data: $(ENV_FILE)
 	VPN_ENV_FILE="$(ENV_FILE)" $(PREPARE_DATA) init $(COMPOSE_CMD)
 
+db-new:
+	PYTHONPATH=src python3 -m vpn_control_plane.db.changelog "$$DB" "$$NAME"
+
+db-status:
+	$(COMPOSE_RUN) run --rm --build --no-deps -T dev python -m vpn_control_plane.db status
+
+db-migrate:
+	@set -e; active=$$($(COMPOSE_RUN) ps --status running -q app); \
+	  if [ -n "$$active" ]; then echo "Run make stop before make db-migrate." >&2; exit 1; fi
+	$(COMPOSE_RUN) run --rm --build --no-deps -T dev python -m vpn_control_plane.db migrate
+
 restore-data: $(ENV_FILE)
 	test -r "$(BACKUP)" || (echo "Usage: make restore-data BACKUP=/path/to/control-plane.db, data.tar.gz or data.json" && exit 2)
 	VPN_ENV_FILE="$(ENV_FILE)" $(PREPARE_DATA) restore $(COMPOSE_CMD) < "$(BACKUP)"
 
-backup-data: $(ENV_FILE) init-data
+backup-data: $(ENV_FILE)
 	mkdir -p backups
 	$(COMPOSE_RUN) run --rm --build dev python -m vpn_control_plane.backup data --output /app/backups/control-plane-$$(date +%Y%m%d-%H%M%S).db
 

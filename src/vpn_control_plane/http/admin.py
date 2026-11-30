@@ -157,10 +157,6 @@ def public_config(state: ControlPlaneState | AdminConfiguration) -> Document:
         client.pop("legacySubId", None)
     for node in config["nodes"]:
         node.pop("apiToken", None)
-    for provider in config["externalSubscriptions"]:
-        provider.pop("url", None)
-    for entry in config["externalInbounds"]:
-        entry.pop("uri", None)
     return config
 
 

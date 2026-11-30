@@ -12,7 +12,8 @@ src/vpn_control_plane/   — application source
   app.py                 — FastAPI factory + lifespan (composition root)
   config.py              — settings (env vars)
   provisioning.py        — client provisioning across nodes
-  data/                  — state models, revision store and legacy migration
+  data/                  — state models, revision store and legacy JSON import
+  db/changelog/          — ordered Yoyo migrations for control-plane and admin-sessions
   subscription/          — subscription link assembly and HTTP rendering
   xui/                   — 3x-ui panel API client
   telegram/              — Telegram bot (aiogram)
@@ -34,6 +35,8 @@ make start     # build images and start (docker compose up -d)
 make stop      # stop containers
 make restart   # rebuild and restart
 make logs      # follow logs
+make db-status # show applied and pending SQLite migrations
+make db-migrate # migrate offline before opening traffic
 make sync      # reconcile the active configuration with the 3x-ui panels
 ```
 

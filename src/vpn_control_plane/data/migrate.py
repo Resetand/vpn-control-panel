@@ -23,6 +23,7 @@ from vpn_control_plane.data.legacy_identity import LegacyIdentities, LegacyResto
 from vpn_control_plane.data.models import ControlPlaneState
 from vpn_control_plane.data.revisions import ConfigurationRevision
 from vpn_control_plane.data.store import ControlPlaneStore, RecordOrigins
+from vpn_control_plane.db.migrations import inspect_database, validate_file
 from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore
 
 ADMIN_SESSIONS_FILE = "admin-sessions.sqlite3"
@@ -151,7 +152,6 @@ def _install_database(
     with tempfile.TemporaryDirectory(prefix=".sqlite-import-", dir=temp_parent) as working_directory:
         staging = Path(working_directory)
         staged_path = staging / "control-plane.db"
-        staged_path.touch(mode=0o600)
         staged = ControlPlaneStore(staged_path, key=key, token_salt=token_salt)
         for entry in revisions:
             try:
@@ -174,7 +174,7 @@ def _install_database(
             feeds=len(snapshot.raw["externalSubscriptions"]),
             cached_feeds=cached_feeds,
         )
-        _finalize_sqlite_file(staged_path)
+        validate_file(staged_path)
 
         if destination.exists():
             return _report_existing(destination, staging, key, token_salt, revisions, report)
@@ -204,14 +204,14 @@ def _report_existing(
         # Compare an older installation using a staged upgrade, leaving it alone until service startup.
         installed = destination
         with closing(sqlite3.connect(destination.absolute().as_uri() + "?mode=ro", uri=True)) as source:
-            if source.execute("PRAGMA user_version").fetchone()[0] == 1:
+            if not inspect_database(source, "control-plane").current:
                 installed = staging / "installed.db"
                 installed.touch(mode=0o600)
                 with closing(sqlite3.connect(installed)) as copy:
                     source.backup(copy)
         store = ControlPlaneStore(installed, key=key, token_salt=token_salt)
         if installed != destination:
-            store.verify_ready()
+            store.migrate_schema(private_copy=True)
         if revisions and (store.token_salt or "") != token_salt:
             raise MigrationError("installed database uses a different public subscription token salt")
         for entry in revisions:
@@ -228,19 +228,6 @@ def _report_existing(
     except (OSError, ValueError, sqlite3.Error):
         raise MigrationError("destination already exists and does not match the installation") from None
     return replace(report, revision=active_revision, already_present=True)
-
-
-def _finalize_sqlite_file(path: Path) -> None:
-    with closing(sqlite3.connect(path)) as db:
-        if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
-            raise MigrationError("could not finalize the SQLite journal")
-        if (
-            db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
-            or db.execute("PRAGMA foreign_key_check").fetchone()
-        ):
-            raise MigrationError("imported database did not pass SQLite integrity checks")
-    with path.open("rb") as stream:
-        os.fsync(stream.fileno())
 
 
 def _copy_sessions(source: Path, storage: Path, environment: Mapping[str, str], *, dry_run: bool) -> None:
@@ -275,7 +262,7 @@ def _copy_sessions(source: Path, storage: Path, environment: Mapping[str, str], 
             temp.touch(mode=0o600)
             with closing(sqlite3.connect(temp)) as copy:
                 original.backup(copy)
-            _finalize_sqlite_file(temp)
+            validate_file(temp)
             if dry_run:
                 if destination_path.exists():
                     _check_existing_sessions(temp, destination_path)

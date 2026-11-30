@@ -202,7 +202,8 @@ def test_store_roundtrip(tmp_path: Path) -> None:
     reloaded = ResolvedInboundsStore(ControlPlaneStore(store.data_file)).load(store.load_feeds())
     assert reloaded[FEED][0].slug == "вильнюс-литва-extra"
     assert reloaded[FEED][0].updated_at == _resolved()[FEED][0].updated_at
-    assert b"vless://lt" not in store.data_file.read_bytes()
+    with store.connection() as db:
+        assert db.execute("SELECT uri FROM subscription_feed_entry WHERE position=0").fetchone()[0] == "vless://lt"
 
 
 # --------------------------------------------------------------------------- state model validation
@@ -464,7 +465,8 @@ async def test_damaged_cached_uri_preserves_other_links_from_the_same_subscripti
         [ResolvedExternalInbound(slug=slug, label=slug, uri=f"vless://{slug}", updated_at="t") for slug in ("a", "b")],
     )
     with store.connection(write=True) as db:
-        db.execute("UPDATE subscription_feed_entry SET uri_ciphertext=X'00' WHERE slug='a'")
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute("UPDATE subscription_feed_entry SET uri=X'00' WHERE slug='a'")
 
     links = (await SubscriptionService(store, public_base_url="https://example.test/s").build("tok")).links
 

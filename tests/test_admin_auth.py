@@ -221,3 +221,22 @@ def test_invalid_login_response_does_not_echo_untrusted_body(tmp_path: Path) -> 
             headers={"Origin": ORIGIN, "Content-Type": "application/json"},
         )
         assert response.status_code == 413
+
+
+def test_browser_cookie_survives_adoption_of_the_pre_yoyo_database(tmp_path: Path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    settings = _settings(tmp_path)
+    with TestClient(_app(settings), base_url=ORIGIN) as client:
+        _login(client)
+        cookie = client.cookies.get("__Host-vpn-admin")
+    with closing(sqlite3.connect(settings.admin_sessions_path)) as db:
+        # The predecessor stored these same session records without a migration journal.
+        for table in ("_yoyo_migration", "_yoyo_log", "_yoyo_version", "yoyo_lock"):
+            db.execute(f"DROP TABLE {table}")
+        db.commit()
+    assert cookie
+    with TestClient(_app(settings), base_url=ORIGIN) as client:
+        client.cookies.set("__Host-vpn-admin", cookie)
+        assert client.get("/admin/api/protected").status_code == 200

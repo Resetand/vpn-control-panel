@@ -2,6 +2,7 @@ import base64
 import json
 import sqlite3
 from collections.abc import Iterator
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -10,9 +11,10 @@ from storage import client_id, inbound_id, node_id, profile_id
 from vpn_control_plane.data.legacy_identity import legacy_entity_id
 from vpn_control_plane.data.models import ControlPlaneState, effective_inbound_ids
 from vpn_control_plane.data.relational import (
-    create_schema,
+    copy_catalog_schema,
     export_rows,
     import_rows,
+    read_admin_configuration,
     read_client_for_telegram,
     read_client_targets,
     read_feeds,
@@ -25,6 +27,7 @@ from vpn_control_plane.data.relational import (
 )
 from vpn_control_plane.data.secrets import Cipher
 from vpn_control_plane.data.tokens import public_subscription_token
+from vpn_control_plane.db.migrations import create_schema
 
 SALT = "legacy-public-salt"
 
@@ -39,11 +42,12 @@ def cipher() -> Cipher:
 
 
 @pytest.fixture
-def db() -> Iterator[sqlite3.Connection]:
-    with sqlite3.connect(":memory:") as connection:
+def db(tmp_path: Path, cipher: Cipher) -> Iterator[sqlite3.Connection]:
+    path = tmp_path / "test.db"
+    create_schema(path, "control-plane", cipher)
+    with sqlite3.connect(path) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
-        create_schema(connection)
         yield connection
 
 
@@ -144,31 +148,50 @@ def state() -> ControlPlaneState:
     )
 
 
-def test_snapshot_reconstructs_all_config_without_persisting_plaintext_credentials(
+def test_snapshot_preserves_plain_configuration_and_encrypted_panel_credentials(
     db: sqlite3.Connection, cipher: Cipher, state: ControlPlaneState
 ) -> None:
     write_state(db, state, cipher, SALT)
     snapshot = export_rows(db)
     serialized = json.dumps(snapshot)
-    for secret in (
-        "protected-panel-location",
-        "private-node-credential",
-        "private-static-share",
-        "private-feed-token",
-        "private-current-client-token",
-        "private-legacy-client-token",
-        "private-profile-token",
-        "private-support-token",
-        "private-profile-userinfo",
-        "private-happ-routing",
-    ):
-        assert secret not in serialized
-        assert secret.encode() not in db.serialize()
+    node = db.execute("SELECT base_path FROM node WHERE id = ?", (node_id(10),)).fetchone()
+    assert node["base_path"] == state.nodes[0].base_path
+    feed = db.execute("SELECT url FROM subscription_feed WHERE id = ?", (feed_id("selected"),)).fetchone()
+    assert feed["url"] == state.external_subscriptions[0].url
+    external = db.execute("SELECT static_uri FROM external_inbound WHERE id = ?", (inbound_id("static"),)).fetchone()
+    assert external["static_uri"] == state.external_inbounds[0].uri
+    profile = state.subscription_types[profile_id("default")]
+    profile_row = db.execute("""
+        SELECT profile_web_page_url, support_url, routing, subscription_userinfo
+        FROM subscription WHERE code = 'default'
+        """).fetchone()
+    assert tuple(profile_row) == (
+        profile.profile_web_page_url,
+        profile.support_url,
+        profile.routing,
+        profile.subscription_userinfo,
+    )
+    client = state.clients[0]
+    assert (
+        db.execute(
+            "SELECT current_token FROM client_subscription_key WHERE client_id = ? AND is_current = 1", (client.id,)
+        ).fetchone()[0]
+        == client.sub_id
+    )
+    assert (
+        db.execute(
+            "SELECT legacy_token FROM client_subscription_key WHERE client_id = ? AND is_legacy = 1", (client.id,)
+        ).fetchone()[0]
+        == client.legacy_sub_id
+    )
+    for node in state.nodes:
+        assert node.api_token not in serialized
+        assert node.api_token.encode() not in db.serialize()
 
     with sqlite3.connect(":memory:") as restored:
         restored.row_factory = sqlite3.Row
         restored.execute("PRAGMA foreign_keys=ON")
-        create_schema(restored)
+        copy_catalog_schema(db, restored)
         import_rows(restored, json.loads(serialized))
         assert read_state(restored, cipher) == state
         assert export_rows(restored) == snapshot
@@ -209,7 +232,7 @@ def test_subscription_reads_only_selected_sources_and_keeps_explicit_empty_overr
 ) -> None:
     write_state(db, state, cipher, SALT)
     db.execute("UPDATE node SET api_token_ciphertext = X'00' WHERE id = ?", (node_id(20),))
-    db.execute("UPDATE subscription_feed SET url_ciphertext = X'00' WHERE name = 'other'")
+    db.execute("UPDATE subscription_feed SET url = '' WHERE name = 'other'")
 
     match = read_subscription(db, state.clients[0].effective_sub_id, "default", cipher)
 
@@ -243,8 +266,8 @@ def test_provisioning_reads_effective_managed_targets_and_preserves_panel_identi
 
     assert client == state.clients[0]
     assert [(node.id, ids) for node, ids in targets] == [(node_id(10), [2]), (node_id(20), [1])]
-    assert read_client_for_telegram(db, "1234", cipher) == client
-    assert read_client_for_telegram(db, "777", cipher) is None
+    assert read_client_for_telegram(db, "1234") == client
+    assert read_client_for_telegram(db, "777") is None
 
 
 def test_renames_keep_links_and_history_restores_the_same_entities(
@@ -253,6 +276,7 @@ def test_renames_keep_links_and_history_restores_the_same_entities(
     write_state(db, state, cipher, SALT)
     previous = export_rows(db)
     renamed = read_state(db, cipher)
+    renamed.nodes[0].label = "Renamed node"
     renamed.external_inbounds[1].label = "Renamed inbound"
     renamed.external_subscriptions[0].name = "renamed-feed"
     renamed.clients[1].xui_email = "renamed-panel-email"
@@ -272,6 +296,9 @@ def test_renames_keep_links_and_history_restores_the_same_entities(
     assert current["inbound_list"] == previous["inbound_list"]
     assert current["inbound_list_item"] == previous["inbound_list_item"]
     assert current["external_inbound"] == previous["external_inbound"]
+    assert [node["api_token_ciphertext"] for node in current["node"]] == [
+        node["api_token_ciphertext"] for node in previous["node"]
+    ]
 
     import_rows(db, previous)
     assert read_state(db, cipher) == state
@@ -314,10 +341,9 @@ def test_catalog_and_feed_readers_return_independent_projections(
 ) -> None:
     write_state(db, state, cipher, SALT)
     selected_feed_id = feed_id("selected")
-    db.execute("UPDATE client_subscription_key SET current_ciphertext = X'00' WHERE current_ciphertext IS NOT NULL")
 
     assert read_nodes(db, cipher) == state.nodes
-    assert read_feeds(db, cipher, feed_id=selected_feed_id) == {selected_feed_id: state.external_subscriptions[0]}
+    assert read_feeds(db, feed_id=selected_feed_id) == {selected_feed_id: state.external_subscriptions[0]}
     assert [(entry.id, entry.node_host, entry.feed_id) for entry in read_inbounds(db)] == [
         (inbound_id("one"), "one.example", None),
         (inbound_id("also-one"), "one.example", None),
@@ -326,6 +352,26 @@ def test_catalog_and_feed_readers_return_independent_projections(
         (inbound_id("exact"), None, feed_id("selected")),
         (inbound_id("regex"), None, feed_id("other")),
     ]
+
+
+def test_admin_catalog_returns_editable_sources_without_reading_panel_credentials(
+    db: sqlite3.Connection, cipher: Cipher, state: ControlPlaneState
+) -> None:
+    write_state(db, state, cipher, SALT)
+    db.execute("UPDATE node SET api_token_ciphertext = X'00'")
+
+    catalog = read_admin_configuration(db, "catalog")
+
+    assert catalog.nodes[0].base_path == state.nodes[0].base_path
+    assert "apiToken" not in catalog.nodes[0].model_dump(by_alias=True)
+    assert catalog.external_inbounds[0].uri == state.external_inbounds[0].uri
+    assert catalog.external_subscriptions == state.external_subscriptions
+    assert all(client.sub_id is None and client.legacy_sub_id is None for client in catalog.clients)
+
+    client_view = read_admin_configuration(db, "client", client_id=state.clients[0].id)
+    assert client_view.clients == state.clients[:1]
+    assert all(inbound.uri is None for inbound in client_view.external_inbounds)
+    assert not client_view.external_subscriptions
 
 
 def test_rejects_a_subscription_key_shared_by_different_clients(
