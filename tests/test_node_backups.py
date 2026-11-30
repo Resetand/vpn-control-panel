@@ -4,14 +4,15 @@ from typing import Any, cast
 
 import pytest
 
+from storage import node_id
 from vpn_control_plane.backup import collect_node_backup_files
 from vpn_control_plane.data import NodeRecord
 
 
-def node(node_id: int, host: str) -> NodeRecord:
+def node(number: int, host: str) -> NodeRecord:
     return NodeRecord.model_validate(
         {
-            "id": node_id,
+            "id": node_id(number),
             "host": host,
             "port": 2053,
             "basePath": "panel",
@@ -25,7 +26,7 @@ class FakeXuiNodeClient:
         self.node = node_record
 
     async def get_database_backup(self) -> bytes:
-        if self.node.id == 2:
+        if self.node.id == node_id(2):
             raise RuntimeError("node is down")
         return f"db-{self.node.id}".encode()
 
@@ -44,7 +45,7 @@ async def test_collects_database_and_config_from_available_nodes_and_reports_err
     )
 
     assert dict(files) == {
-        "eu.example.test-1-x-ui.db": b"db-1",
-        "eu.example.test-1-xray-config.json": b"config-1",
-        "node-backup-errors.txt": b"node 2 (msk.example.test): node is down\n",
+        f"eu.example.test-{node_id(1)}-x-ui.db": f"db-{node_id(1)}".encode(),
+        f"eu.example.test-{node_id(1)}-xray-config.json": f"config-{node_id(1)}".encode(),
+        "node-backup-errors.txt": f"node {node_id(2)} (msk.example.test): node is down\n".encode(),
     }

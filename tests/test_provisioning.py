@@ -4,19 +4,18 @@ import asyncio
 import secrets
 from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
 import pytest
 
-from storage import seed_store
-from vpn_control_plane.data import ControlPlaneStore, NodeRecord, normalize_subscription_types
+from storage import client_id, inbound_id, node_id, profile_id, seed_store
+from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 from vpn_control_plane.data import store as store_module
 from vpn_control_plane.provisioning import (
     ProvisioningError,
     ProvisioningService,
     build_client_payload,
-    client_email,
     compute_node_flow,
-    telegram_client_id,
 )
 from vpn_control_plane.sync import ClientSyncService
 from vpn_control_plane.xui import XuiClientInfo, XuiInbound
@@ -156,11 +155,14 @@ def service_with_fakes(
     fake_clients: dict[int, FakeXuiClient] = {}
     initial_clients_by_node = initial_clients_by_node or {}
 
+    fixture_ids = {node_id(number): number for number in inbounds_by_node}
+
     def factory(node: NodeRecord) -> FakeXuiClient:
-        client = fake_clients.get(node.id)
+        number = fixture_ids[node.id]
+        client = fake_clients.get(number)
         if client is None:
-            client = FakeXuiClient(node, inbounds_by_node[node.id], initial_clients_by_node.get(node.id))
-            fake_clients[node.id] = client
+            client = FakeXuiClient(node, inbounds_by_node[number], initial_clients_by_node.get(number))
+            fake_clients[number] = client
         return client
 
     service = ProvisioningService(
@@ -175,8 +177,8 @@ def two_panel_store(tmp_path: Path) -> ControlPlaneStore:
     return prepare_store(
         tmp_path,
         clients=[
-            {"id": "alice", "subId": "sub-alice", "inboundTags": ["a"]},
-            {"id": "bob", "subId": "sub-bob", "inboundTags": ["b"]},
+            {"id": "1001", "subId": "sub-alice", "inboundTags": ["a"]},
+            {"id": "1002", "subId": "sub-bob", "inboundTags": ["b"]},
         ],
         inbounds=[
             {"tag": "a", "label": "A", "nodeId": 1, "xuiInboundId": 1},
@@ -206,10 +208,10 @@ async def test_issuance_to_another_panel_does_not_wait_for_pending_write(tmp_pat
 
     first = ProvisioningService(store, node_client_factory=factory)
     second = ProvisioningService(ControlPlaneStore(store.data_file), node_client_factory=factory)
-    pending = asyncio.create_task(first.ensure_client("alice"))
+    pending = asyncio.create_task(first.ensure_telegram_user(1001, comment="Alice"))
     try:
         await asyncio.wait_for(adding.wait(), timeout=5)
-        issued = await asyncio.wait_for(second.ensure_client("bob"), timeout=1)
+        issued = await asyncio.wait_for(second.ensure_telegram_user(1002, comment="Bob"), timeout=1)
         assert issued.created == 1
     finally:
         resume.set()
@@ -227,7 +229,7 @@ async def test_concurrent_writes_to_the_same_panel_preserve_both_clients(
     class ReadModifyWritePanel(FakeXuiClient):
         async def add_client(self, client: JsonObject, inbound_ids: list[int]) -> None:
             clients = self._clients.copy()
-            if client["email"] == "alice":
+            if client["email"] == "1001":
                 adding.set()
                 await resume.wait()
             clients[client["email"]] = XuiClientInfo(client=client, inbound_ids=inbound_ids)
@@ -236,19 +238,19 @@ async def test_concurrent_writes_to_the_same_panel_preserve_both_clients(
     panel = ReadModifyWritePanel(store.load_nodes()[0], [inbound(1)])
     first = ProvisioningService(store, node_client_factory=lambda _: cast(Any, panel))
     second = ProvisioningService(ControlPlaneStore(store.data_file), node_client_factory=lambda _: cast(Any, panel))
-    pending = asyncio.create_task(first.ensure_client("alice"))
+    pending = asyncio.create_task(first.ensure_telegram_user(1001, comment="Alice"))
     try:
         await asyncio.wait_for(adding.wait(), timeout=5)
         monkeypatch.setattr(store_module, "PANEL_LOCK_TIMEOUT", 0.2)
         with pytest.raises(ProvisioningError, match="timed out waiting for panel writes"):
-            await asyncio.wait_for(second.ensure_client("bob"), timeout=1)
+            await asyncio.wait_for(second.ensure_telegram_user(1002, comment="Bob"), timeout=1)
     finally:
         resume.set()
         await asyncio.wait_for(pending, timeout=5)
 
-    issued = await second.ensure_client("bob")
+    issued = await second.ensure_telegram_user(1002, comment="Bob")
     assert issued.created == 1
-    assert {client.client["email"] for client in await panel.list_clients()} == {"alice", "bob"}
+    assert {client.client["email"] for client in await panel.list_clients()} == {"1001", "1002"}
 
 
 @pytest.mark.asyncio
@@ -279,20 +281,14 @@ async def test_only_writing_sync_blocks_issuance(
         await asyncio.wait_for(listing.wait(), timeout=5)
         monkeypatch.setattr(store_module, "PANEL_LOCK_TIMEOUT", 0.2)
         if dry_run:
-            issued = await asyncio.wait_for(provisioning.ensure_client("bob"), timeout=1)
+            issued = await asyncio.wait_for(provisioning.ensure_telegram_user(1002, comment="Bob"), timeout=1)
             assert issued.created == 1
         else:
             with pytest.raises(ProvisioningError, match="timed out waiting for panel writes"):
-                await asyncio.wait_for(provisioning.ensure_client("bob"), timeout=1)
+                await asyncio.wait_for(provisioning.ensure_telegram_user(1002, comment="Bob"), timeout=1)
     finally:
         resume.set()
         await asyncio.wait_for(pending, timeout=5)
-
-
-@pytest.mark.asyncio
-async def test_selects_control_plane_ids_and_email() -> None:
-    assert telegram_client_id(123456789) == "123456789"
-    assert client_email("123456789") == "123456789"
 
 
 @pytest.mark.asyncio
@@ -302,13 +298,14 @@ async def test_new_client_provisioning_adds_to_all_nodes_and_persists_record(tmp
 
     result = await service.ensure_telegram_user(123, comment="Kirill", username="resetand")
 
-    assert result.client.id == "123"
+    assert str(UUID(result.client.id)) == result.client.id
+    assert result.client.xui_email == "123"
     assert result.client.effective_sub_id == SUBSCRIPTION_ID
     assert result.created == 2
     # Node 1: one add_client call with all target inbound ids
     assert len(clients[1].add_calls) == 1
     payload_1, ids_1 = clients[1].add_calls[0]
-    assert payload_1["email"] == client_email("123")
+    assert payload_1["email"] == "123"
     assert payload_1["subId"] == SUBSCRIPTION_ID
     assert payload_1["tgId"] == 123
     assert payload_1["flow"] == "xtls-rprx-vision"  # vless + tcp
@@ -316,13 +313,14 @@ async def test_new_client_provisioning_adds_to_all_nodes_and_persists_record(tmp
     # Node 2: vmess gets no flow
     assert len(clients[2].add_calls) == 1
     payload_2, ids_2 = clients[2].add_calls[0]
-    assert payload_2["email"] == client_email("123")
+    assert payload_2["email"] == "123"
     assert payload_2["flow"] == ""  # vmess → no flow
     assert ids_2 == [2]
     saved = store.snapshot().raw
     assert saved["clients"] == [
         {
-            "id": "123",
+            "id": result.client.id,
+            "xuiEmail": "123",
             "comment": "Kirill (@resetand)",
             "telegramId": "123",
             "subId": SUBSCRIPTION_ID,
@@ -333,7 +331,7 @@ async def test_new_client_provisioning_adds_to_all_nodes_and_persists_record(tmp
 @pytest.mark.asyncio
 async def test_returning_client_reuses_existing_inbound_assignments(tmp_path: Path) -> None:
     store = prepare_store(tmp_path, clients=[{"id": "123", "comment": "Existing"}])
-    email = client_email("123")
+    email = "123"
     initial = {
         1: {email: XuiClientInfo(client={"email": email}, inbound_ids=[1])},
         2: {email: XuiClientInfo(client={"email": email}, inbound_ids=[2])},
@@ -344,7 +342,7 @@ async def test_returning_client_reuses_existing_inbound_assignments(tmp_path: Pa
         initial,
     )
 
-    result = await service.ensure_client("123", comment="New comment")
+    result = await service.ensure_telegram_user(123, comment="New comment")
 
     assert result.created == 0
     assert result.reused == 2
@@ -355,7 +353,8 @@ async def test_returning_client_reuses_existing_inbound_assignments(tmp_path: Pa
     saved = store.snapshot().raw
     assert saved["clients"] == [
         {
-            "id": "123",
+            "id": client_id("123"),
+            "xuiEmail": "123",
             "comment": "Existing",
             "telegramId": "123",
             "subId": SUBSCRIPTION_ID,
@@ -368,7 +367,7 @@ async def test_returning_client_reuses_existing_inbound_assignments(tmp_path: Pa
 async def test_partial_provisioning_adds_only_missing_cross_node_inbounds(tmp_path: Path) -> None:
     # Node 1 already has the client; node 2 does not.
     store = prepare_store(tmp_path)
-    email = client_email("123")
+    email = "123"
     initial = {1: {email: XuiClientInfo(client={"email": email}, inbound_ids=[1])}}
     service, clients = service_with_fakes(
         store,
@@ -376,7 +375,7 @@ async def test_partial_provisioning_adds_only_missing_cross_node_inbounds(tmp_pa
         initial,
     )
 
-    result = await service.ensure_client("123", comment="Partial")
+    result = await service.ensure_telegram_user(123, comment="Partial")
 
     assert result.created == 1
     assert result.reused == 1
@@ -396,7 +395,7 @@ async def test_partial_provisioning_attaches_missing_inbounds_within_a_node(tmp_
             {"tag": "b", "label": "B", "nodeId": 1, "xuiInboundId": 2},
         ],
     )
-    email = client_email("123")
+    email = "123"
     initial = {1: {email: XuiClientInfo(client={"email": email}, inbound_ids=[1])}}
     service, clients = service_with_fakes(
         store,
@@ -404,7 +403,7 @@ async def test_partial_provisioning_attaches_missing_inbounds_within_a_node(tmp_
         initial,
     )
 
-    result = await service.ensure_client("123", comment="Attach missing")
+    result = await service.ensure_telegram_user(123, comment="Attach missing")
 
     assert result.created == 1
     assert result.reused == 1
@@ -424,7 +423,7 @@ async def test_external_inbounds_are_skipped_during_provisioning(tmp_path: Path)
     )
     service, clients = service_with_fakes(store, {1: [inbound(1, "vless")], 2: []})
 
-    await service.ensure_client("123", comment="Skip external")
+    await service.ensure_telegram_user(123, comment="Skip external")
 
     assert len(clients[1].add_calls) == 1
     assert 2 not in clients
@@ -443,12 +442,12 @@ async def test_explicit_client_inbound_tags_restrict_provisioning_scope(tmp_path
     )
     service, clients = service_with_fakes(store, {1: [inbound(1, "vless")], 2: [inbound(2, "vless")]})
 
-    result = await service.ensure_client("123", comment="Keep override")
+    result = await service.ensure_telegram_user(123, comment="Keep override")
 
     assert result.created == 1
     assert 1 not in clients  # node 1 not touched
-    assert clients[2].add_calls[0][0]["email"] == client_email("123")
-    assert result.client.subscription_inbounds["default"] == ["personal"]
+    assert clients[2].add_calls[0][0]["email"] == "123"
+    assert result.client.subscription_inbounds[profile_id("default")] == [inbound_id("personal")]
 
 
 @pytest.mark.asyncio
@@ -465,7 +464,7 @@ async def test_restricted_client_is_provisioned_on_default_inbounds_its_abroad_l
     )
     service, clients = service_with_fakes(store, {1: [inbound(1, "vless")], 2: [inbound(2, "vless")]})
 
-    result = await service.ensure_client("123", comment="Existing")
+    result = await service.ensure_telegram_user(123, comment="Existing")
 
     assert result.created == 2
     assert clients[1].add_calls[0][1] == [1]
@@ -484,32 +483,35 @@ async def test_abroad_inbound_tags_are_provisioned_and_kept_on_the_record(tmp_pa
     )
     service, clients = service_with_fakes(store, {1: [inbound(1, "vless")], 2: [inbound(2, "vless")]})
 
-    result = await service.ensure_client("123", comment="Existing")
+    result = await service.ensure_telegram_user(123, comment="Existing")
 
     assert clients[1].add_calls[0][1] == [1]
     assert clients[2].add_calls[0][1] == [2]
-    assert result.client.subscription_inbounds["abroad"] == ["abroad"]
-    assert store.load_state().clients[0].subscription_inbounds["abroad"] == ["abroad"]
+    assert result.client.subscription_inbounds[profile_id("abroad")] == [inbound_id("abroad")]
+    assert store.load_state().clients[0].subscription_inbounds[profile_id("abroad")] == [inbound_id("abroad")]
 
 
 @pytest.mark.asyncio
 async def test_third_subscription_type_provisions_its_own_inbounds(tmp_path: Path) -> None:
-    state = normalize_subscription_types(
-        build_state(
-            clients=[{"id": "123", "inboundTags": [], "abroadInboundTags": []}],
-            inbounds=[
-                {"tag": "home", "label": "Home", "nodeId": 1, "xuiInboundId": 1},
-                {"tag": "work", "label": "Work", "nodeId": 2, "xuiInboundId": 2},
-            ],
-        )
+    state = build_state(
+        clients=[{"id": "123"}],
+        inbounds=[
+            {"tag": "home", "label": "Home", "nodeId": 1, "xuiInboundId": 1},
+            {"tag": "work", "label": "Work", "nodeId": 2, "xuiInboundId": 2},
+        ],
     )
-    state["subscriptionTypes"]["work"] = {"label": "Work", "inboundTags": ["work"]}
+    del state["defaultClientInboundTags"]
+    state["subscriptionTypes"] = {
+        "default": {"label": "Home", "inboundTags": []},
+        "abroad": {"label": "Abroad", "inboundTags": []},
+        "work": {"label": "Work", "inboundTags": ["work"]},
+    }
     path = tmp_path / "control-plane.db"
     write_json(path, state)
     store = ControlPlaneStore(path)
     service, panels = service_with_fakes(store, {1: [inbound(1)], 2: [inbound(2)]})
 
-    result = await service.ensure_client("123", comment="Existing")
+    result = await service.ensure_telegram_user(123, comment="Existing")
 
     assert result.created == 1
     assert 1 not in panels
@@ -541,14 +543,14 @@ def test_vless_flow_empty_when_mixed_tcp_and_non_tcp_vless_on_same_node() -> Non
 
 def test_client_payload_contains_required_fields_without_credentials() -> None:
     payload = build_client_payload(
-        client_id="456",
+        xui_email="456",
         sub_id="sub-xyz",
         comment="Test user",
         telegram_id=456,
         flow="xtls-rprx-vision",
     )
 
-    assert payload["email"] == client_email("456")
+    assert payload["email"] == "456"
     assert payload["subId"] == "sub-xyz"
     assert payload["comment"] == "Test user"
     assert payload["tgId"] == 456
@@ -566,8 +568,8 @@ async def test_concurrent_provisioning_for_same_client_is_serialized(tmp_path: P
     service, clients = service_with_fakes(store, {1: [inbound(1, "vless")]})
 
     await asyncio.gather(
-        service.ensure_client("123", comment="Concurrent"),
-        service.ensure_client("123", comment="Concurrent"),
+        service.ensure_telegram_user(123, comment="Concurrent"),
+        service.ensure_telegram_user(123, comment="Concurrent"),
     )
 
     assert len(clients[1].add_calls) == 1
@@ -597,10 +599,10 @@ async def test_provisioning_keeps_admin_changes_saved_while_node_request_was_pen
     await asyncio.wait_for(request_started.wait(), timeout=5)
 
     admin_snapshot = store.snapshot()
-    draft = normalize_subscription_types(admin_snapshot.raw)
+    draft = admin_snapshot.raw
     draft["clients"][0]["comment"] = "Owner comment"
-    draft["clients"].append({"id": "new"})
-    draft["subscriptionTypes"]["default"]["announce"] = "Maintenance"
+    draft["clients"].append({"id": client_id("new"), "xuiEmail": "new", "subId": "new-token"})
+    draft["subscriptionTypes"][profile_id("default")]["announce"] = "Maintenance"
     store.commit(draft, expected_revision=admin_snapshot.revision.id, actor="Owner", description="Edit")
     continue_request.set()
     issued = await issuing
@@ -609,8 +611,8 @@ async def test_provisioning_keeps_admin_changes_saved_while_node_request_was_pen
     assert issued.client.telegram_id == "123"
     assert issued.client.legacy_subscription_ids == {"123"}
     assert store.snapshot().raw["clients"][0]["subId"] == SUBSCRIPTION_ID
-    assert [client.id for client in store.load_state().clients] == ["123", "another", "new"]
-    assert store.load_state().subscription_types["default"].announce == "Maintenance"
+    assert [client.xui_email for client in store.load_state().clients] == ["123", "another", "new"]
+    assert store.load_state().subscription_types[profile_id("default")].announce == "Maintenance"
     assert [revision.actor for revision in store.list_revisions()] == ["Owner", "Telegram", "Система"]
 
 
@@ -632,14 +634,15 @@ async def test_telegram_issuance_preserves_detached_client_and_reserves_a_new_id
     )
 
     assert first.client == second.client
-    assert first.client.id != "123"
+    assert first.client.xui_email != "123"
     assert first.client.telegram_id == "123"
     previous = store.subscription("original-subscription", "default")
     assert previous is not None
-    assert previous[1].id == "123"
+    assert previous[1].xui_email == "123"
+    assert previous[1].id != first.client.id
     assert previous[1].telegram_id is None
     [(payload, _)] = panels[1].add_calls
-    assert payload["email"] == first.client.id
+    assert payload["email"] == first.client.xui_email
     assert payload["tgId"] == 123
 
 
@@ -666,9 +669,9 @@ async def test_issuance_reconciles_assignments_changed_during_panel_call(tmp_pat
         ],
     )
     snapshot = store.snapshot()
-    draft = normalize_subscription_types(snapshot.raw)
-    draft["subscriptionTypes"]["default"]["inboundTags"] = ["a"]
-    draft["subscriptionTypes"]["abroad"]["inboundTags"] = []
+    draft = snapshot.raw
+    draft["subscriptionTypes"][profile_id("default")]["inboundIds"] = [inbound_id("a")]
+    draft["subscriptionTypes"][profile_id("abroad")]["inboundIds"] = []
     store.commit(draft, expected_revision=snapshot.revision.id, actor="Owner", description="Select A")
     adding = asyncio.Event()
     resume = asyncio.Event()
@@ -687,7 +690,7 @@ async def test_issuance_reconciles_assignments_changed_during_panel_call(tmp_pat
     try:
         await asyncio.wait_for(adding.wait(), timeout=5)
         current = store.snapshot()
-        current.raw["subscriptionTypes"]["default"]["inboundTags"] = ["b"]
+        current.raw["subscriptionTypes"][profile_id("default")]["inboundIds"] = [inbound_id("b")]
         store.commit(current.raw, expected_revision=current.revision.id, actor="Owner", description="Select B")
     finally:
         resume.set()
@@ -734,7 +737,7 @@ async def test_manual_issuance_skips_a_reserved_panel_identity(tmp_path: Path, m
     monkeypatch.setattr(secrets, "token_hex", lambda _: next(candidates))
     service, _ = service_with_fakes(store, {1: [inbound(1)], 2: [inbound(2)]})
     result = await service.issue_manual_client(comment="Extra")
-    assert result.client.id == "available"
-    original = store.client_subscription("taken", "default")
+    assert result.client.xui_email == "available"
+    original = store.client_subscription(client_id("taken"), profile_id("default"))
     assert original is not None
     assert original[1].effective_sub_id == "existing"

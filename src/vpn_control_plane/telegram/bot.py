@@ -170,7 +170,7 @@ async def handle_start(message: Message, services: TelegramBotServices, bot: Bot
 
 async def handle_abroad(message: Message, services: TelegramBotServices, bot: Bot | None = None) -> None:
     result = await _provision_telegram_user(
-        message, services, bot, command="/abroad", required_type=ABROAD_SUBSCRIPTION_TYPE
+        message, services, bot, command="/abroad", required_profile_code=ABROAD_SUBSCRIPTION_TYPE
     )
     if result is None:
         return
@@ -185,7 +185,7 @@ async def _provision_telegram_user(
     bot: Bot | None,
     *,
     command: str,
-    required_type: str | None = None,
+    required_profile_code: str | None = None,
 ) -> ProvisioningResult | None:
     user = message.from_user
     if user is None:
@@ -200,7 +200,9 @@ async def _provision_telegram_user(
         return None
 
     await message.answer("Настраиваю VPN-доступ, подождите...")
-    if required_type is not None and not await asyncio.to_thread(services.store.has_subscription_type, required_type):
+    if required_profile_code is not None and not await asyncio.to_thread(
+        services.store.has_subscription_type, required_profile_code
+    ):
         await message.answer("Этот тип подписки сейчас недоступен.")
         return None
     try:

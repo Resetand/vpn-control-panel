@@ -13,9 +13,8 @@ from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, ConfigDict, Field
 
 from vpn_control_plane.data.models import (
+    ExternalInboundRecord,
     ExternalSubscriptionRecord,
-    ExternalSubscriptionRef,
-    parse_external_subscription_ref,
 )
 from vpn_control_plane.data.relational import read_feeds
 
@@ -79,13 +78,13 @@ class ResolvedInboundsStore:
 
     def load(self, subscriptions: Sequence[ExternalSubscriptionRecord]) -> ResolvedInbounds:
         resolved: ResolvedInbounds = {}
-        for name, rows in self._load_entries(subscriptions, include_uri=True).items():
-            entries = resolved[name] = []
+        for feed_id, rows in self._load_entries(subscriptions, include_uri=True).items():
+            entries = resolved[feed_id] = []
             for row in rows:
                 try:
                     uri = self._store.cipher.decrypt(row["uri_ciphertext"])
                 except InvalidToken:
-                    logger.warning("Skipping unreadable cached connection in feed %s (entry %s)", name, row["slug"])
+                    logger.warning("Skipping unreadable cached connection in feed %s (entry %s)", feed_id, row["slug"])
                     continue
                 entries.append(
                     ResolvedExternalInbound(slug=row["slug"], label=row["label"], updatedAt=row["updated_at"], uri=uri)
@@ -96,11 +95,11 @@ class ResolvedInboundsStore:
         self, subscriptions: Sequence[ExternalSubscriptionRecord]
     ) -> dict[str, list[ResolvedExternalInboundLabel]]:
         return {
-            name: [
+            feed_id: [
                 ResolvedExternalInboundLabel(slug=row["slug"], label=row["label"], updatedAt=row["updated_at"])
                 for row in rows
             ]
-            for name, rows in self._load_entries(subscriptions, include_uri=False).items()
+            for feed_id, rows in self._load_entries(subscriptions, include_uri=False).items()
         }
 
     def _load_entries(
@@ -112,19 +111,19 @@ class ResolvedInboundsStore:
         uri = ", entry.uri_ciphertext" if include_uri else ""
         with self._store.connection() as db:
             rows = db.execute(
-                f"""WITH requested(name, fingerprint) AS (VALUES {placeholders})
-                    SELECT requested.name, entry.slug, entry.label, entry.updated_at{uri}
-                    FROM requested JOIN subscription_feed AS feed ON feed.name = requested.name
+                f"""WITH requested(feed_id, fingerprint) AS (VALUES {placeholders})
+                    SELECT requested.feed_id, entry.slug, entry.label, entry.updated_at{uri}
+                    FROM requested JOIN subscription_feed AS feed ON feed.id = requested.feed_id
                     JOIN subscription_feed_cache AS cache
                       ON cache.feed_id = feed.id AND cache.source_fingerprint = requested.fingerprint
                     LEFT JOIN subscription_feed_entry AS entry
                       ON entry.feed_id = feed.id AND entry.source_fingerprint = requested.fingerprint
                     ORDER BY feed.display_order, entry.position""",
-                [value for sub in subscriptions for value in (sub.name, self._fingerprint(sub))],
+                [value for sub in subscriptions for value in (sub.id, self._fingerprint(sub))],
             ).fetchall()
         resolved: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
-            entries = resolved.setdefault(row["name"], [])
+            entries = resolved.setdefault(row["feed_id"], [])
             if row["slug"] is not None:
                 entries.append(row)
         return resolved
@@ -172,24 +171,21 @@ class ResolvedInboundsStore:
         return self._store.cipher.fingerprint(f"subscription-feed:{source_definition(source)}")
 
 
-def resolve_reference(uri: str, resolved: ResolvedInbounds) -> str | None:
-    """Pass literal URIs through and skip unresolved feed references."""
-    try:
-        ref = parse_external_subscription_ref(uri)
-    except ValueError:
+def resolve_reference(inbound: ExternalInboundRecord, resolved: ResolvedInbounds) -> str | None:
+    if inbound.uri is not None:
+        return inbound.uri
+    if inbound.feed_id is None or inbound.selector_kind is None or inbound.selector is None:
         return None
-    if ref is None:
-        return uri
-    entry = match_reference(ref, resolved.get(ref.name, []))
+    entry = match_reference(inbound.selector_kind, inbound.selector, resolved.get(inbound.feed_id, []))
     return entry.uri if entry else None
 
 
 def match_reference[Entry: ResolvedExternalInboundLabel](
-    ref: ExternalSubscriptionRef, entries: Sequence[Entry]
+    selector_kind: str, selector: str, entries: Sequence[Entry]
 ) -> Entry | None:
-    if ref.is_regex:
+    if selector_kind == "regex":
         try:
-            pattern = re.compile(ref.query)
+            pattern = re.compile(selector)
         except re.error:
             return None
         for entry in entries:
@@ -197,6 +193,6 @@ def match_reference[Entry: ResolvedExternalInboundLabel](
                 return entry
         return None
     for entry in entries:
-        if entry.slug == ref.query:
+        if entry.slug == selector:
             return entry
     return None

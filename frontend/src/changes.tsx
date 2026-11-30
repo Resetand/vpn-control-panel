@@ -12,13 +12,13 @@ import {
   Text,
 } from "@mantine/core";
 import { Check, CircleAlert, RotateCw } from "lucide-react";
-import { errorMessage, subscriptionTypeValue } from "./api";
-import { subscriptionTypeLabels } from "./common";
+import { errorMessage, profileValue } from "./api";
+import { subscriptionProfileLabels } from "./common";
 import type { DraftPreview } from "./draft";
-import type { Application, ApplicationState, Difference, Request } from "./api";
+import type { ApplicationState, Difference, JsonValue } from "./api";
 
 const fieldLabels: Record<string, string> = {
-  subscriptionTypes: "Типы подписок",
+  subscriptionTypes: "Профили подписок",
   profileTitle: "Название профиля",
   profileUpdateInterval: "Интервал обновления",
   profileWebPageUrl: "Страница профиля",
@@ -29,8 +29,8 @@ const fieldLabels: Record<string, string> = {
   routing: "Маршрутизация",
   routingEnable: "Включать правила в Happ",
   clients: "Клиенты",
-  comment: "Комментарий",
-  inboundTags: "Подключения по умолчанию",
+  comment: "Название клиента",
+  inboundIds: "Подключения по умолчанию",
   subscriptionInbounds: "Подключения в подписке",
   nodes: "Узлы 3x-ui",
   externalInbounds: "Внешние подключения",
@@ -38,14 +38,18 @@ const fieldLabels: Record<string, string> = {
   inbounds: "Подключения",
   label: "Название",
   uri: "Источник подключения",
-  xuiInboundId: "ID inbound в 3x-ui",
+  xuiInboundId: "ID входа 3x-ui",
   critical: "Критичное подключение",
   subId: "ID подписки",
   legacySubId: "Прежний ID подписки",
   telegramId: "Telegram ID",
   id: "ID",
-  tag: "Тег",
-  name: "Имя",
+  name: "Имя источника",
+  xuiEmail: "ID в 3x-ui",
+  code: "Код профиля",
+  feedId: "Внешний источник",
+  selectorKind: "Способ выбора",
+  selector: "Запись или правило выбора",
   xuiFallbackClientEmail: "Резервный клиент 3x-ui",
   outage: "Объявлен недоступным",
   host: "Хост",
@@ -85,36 +89,21 @@ export function DiffTable({
         </Table.Thead>
         <Table.Tbody>
           {changes.map(({ path, before, after }) => {
-            const segments = path.split("/");
-            const clientAssignments =
-              segments[0] === "clients" &&
-              segments[2] === "subscriptionInbounds";
-            const subscriptionType = segments[0] === "subscriptionTypes";
-            const typeIndex = clientAssignments ? 3 : subscriptionType ? 1 : -1;
-            const list = clientAssignments
-              ? "override"
-              : subscriptionType && segments[2] === "inboundTags"
-                ? "inbounds"
-                : subscriptionType && segments.length === 1
-                  ? "types"
-                  : undefined;
-            const valueNames = list === "types" ? typeLabels : names;
+            const list = assignmentList(path);
             return (
-              <Table.Tr key={path}>
+              <Table.Tr key={JSON.stringify(path)}>
                 <Table.Td fw={550}>
-                  {segments
-                    .map((part, index) => {
-                      if (index === typeIndex) return named(typeLabels, part);
-                      if (segments[0] === "clients" && index === 1) return part;
-                      return named(fieldLabels, part);
-                    })
-                    .join(" / ")}
+                  {path.map((part, index) => {
+                    if (isProfileId(path, index)) return named(typeLabels, part);
+                    if (isEntityId(path, index)) return named(names, part);
+                    return named(fieldLabels, part);
+                  }).join(" / ")}
                 </Table.Td>
                 <Table.Td className="diff-before">
-                  {formatValue(before, valueNames, list)}
+                  {formatValue(before, path, names, typeLabels, list)}
                 </Table.Td>
                 <Table.Td className="diff-after">
-                  {formatValue(after, valueNames, list)}
+                  {formatValue(after, path, names, typeLabels, list)}
                 </Table.Td>
               </Table.Tr>
             );
@@ -129,24 +118,57 @@ function named(names: Record<string, string>, key: string) {
   return Object.hasOwn(names, key) ? names[key] : key;
 }
 
+const entityCollections = new Set(["clients", "nodes", "inbounds", "externalInbounds", "externalSubscriptions"]);
+
+function isProfileId(path: string[], index: number) {
+  return (path[0] === "subscriptionTypes" && index === 1) ||
+    (path[0] === "clients" && path[2] === "subscriptionInbounds" && index === 3);
+}
+
+function isEntityId(path: string[], index: number) {
+  return (index === 1 && entityCollections.has(path[0])) ||
+    (path[0] === "nodes" && path[2] === "inbounds" && index === 3);
+}
+
+function assignmentList(path: string[]) {
+  if (path[0] === "clients" && path[2] === "subscriptionInbounds" && path.length === 4) return "override";
+  if (path[0] === "subscriptionTypes" && path[2] === "inboundIds") return "inbounds";
+}
+
 function formatValue(
-  value: string | null,
+  value: JsonValue,
+  path: string[],
   names: Record<string, string>,
-  list?: "override" | "inbounds" | "types",
-) {
-  if (value === null || value === "—")
-    return list === "override" ? "Общий набор" : "—";
-  if (list && value.startsWith("[")) {
-    const tags: unknown = JSON.parse(value);
-    if (Array.isArray(tags)) {
-      if (tags.length === 0) return "Пустой набор";
-      return tags
-        .map((tag: string, index) => `${index + 1}. ${named(names, tag)}`)
-        .join("\n");
-    }
-  }
+  typeLabels: Record<string, string>,
+  list = assignmentList(path),
+): string {
+  if (value === null) return list === "override" ? "Как в профиле" : "—";
   if (value === "") return "Пустая строка";
-  return value;
+  if (typeof value === "boolean") return value ? "Да" : "Нет";
+  if (typeof value === "number") return String(value);
+  const field = path.at(-1);
+  if (typeof value === "string") {
+    if (field === "feedId") return named(names, value);
+    if (field === "selectorKind") return value === "slug" ? "Конкретная запись" : "Первое совпадение по правилу";
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return list ? "Пустой набор" : "Пустой список";
+    const itemNames = field === "subscriptionTypes" ? typeLabels : names;
+    const ids = list || field === "subscriptionTypes" || entityCollections.has(field ?? "");
+    return value.map((item, index) => {
+      const label = ids && typeof item === "string"
+        ? named(itemNames, item)
+        : formatValue(item, [...path, String(index)], names, typeLabels);
+      return `${index + 1}. ${label}`;
+    }).join("\n");
+  }
+  return Object.entries(value).map(([key, item]) => {
+    const part = isProfileId([...path, key], path.length)
+      ? named(typeLabels, key)
+      : named(fieldLabels, key);
+    return `${part} · ${formatValue(item, [...path, key], names, typeLabels)}`;
+  }).join("\n") || "—";
 }
 
 export function SaveDraftDialog({
@@ -168,7 +190,7 @@ export function SaveDraftDialog({
 }) {
   const typeLabels = {
     ...previousTypeLabels,
-    ...subscriptionTypeLabels(preview.config.subscriptionTypes),
+    ...subscriptionProfileLabels(preview.config.subscriptionTypes),
   };
   return (
     <Modal
@@ -207,11 +229,11 @@ export function SaveDraftDialog({
                     justify="space-between"
                   >
                     <Text size="sm" ff="monospace" className="break-anywhere">
-                      {id}
+                      {named(names, id)}
                     </Text>
                     <Group gap={5}>
-                      {profiles.map((typeId) => {
-                        const count = subscriptionTypeValue(preview.effective[id], typeId)?.length;
+                      {profiles.map((profileId) => {
+                        const count = profileValue(preview.effective[id], profileId)?.length;
                         const status =
                           count === undefined
                             ? "подписка удалена"
@@ -220,11 +242,11 @@ export function SaveDraftDialog({
                               : `подключений: ${count}`;
                         return (
                           <Badge
-                            key={typeId}
+                            key={profileId}
                             variant="light"
                             color={count === 0 ? "orange" : "gray"}
                           >
-                            {named(typeLabels, typeId)} · {status}
+                            {named(typeLabels, profileId)} · {status}
                           </Badge>
                         );
                       })}
@@ -255,14 +277,12 @@ export function ApplicationReport({
   status,
   results,
   provider,
-  request,
-  update,
+  onRetry,
   dismiss,
 }: ApplicationState & {
   revision: number;
-  provider?: string;
-  request: Request;
-  update: (result: Application) => Promise<void>;
+  provider?: boolean;
+  onRetry: () => Promise<void>;
   dismiss?: () => void;
 }) {
   const [retrying, setRetrying] = useState(false);
@@ -282,9 +302,7 @@ export function ApplicationReport({
     setRetrying(true);
     setError("");
     try {
-      await update(
-        await request<Application>("/apply", provider ? { provider } : {}),
-      );
+      await onRetry();
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {
@@ -313,7 +331,7 @@ export function ApplicationReport({
                   {name}
                 </Text>
                 <Badge color={ok ? "ink" : "orange"} variant="light">
-                  {ok ? "Применено" : "Ошибка"}
+                  {ok ? (provider ? "Обновлён" : "Применено") : "Ошибка"}
                 </Badge>
               </Group>
               {detail && (

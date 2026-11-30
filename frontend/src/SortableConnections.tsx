@@ -6,7 +6,7 @@ import { ActionIcon, Text } from '@mantine/core';
 import { GripVertical, X } from 'lucide-react';
 
 interface Connection {
-  tag: string;
+  id: string;
   name: string;
 }
 
@@ -19,7 +19,7 @@ interface RowProps {
 }
 
 function SortableRow(props: RowProps) {
-  const { ref, handleRef, isDragSource } = useSortable({ id: props.item.tag, index: props.index });
+  const { ref, handleRef, isDragSource } = useSortable({ id: props.item.id, index: props.index });
   return <ConnectionRow {...props} rowRef={ref} handleRef={handleRef} moving={isDragSource} />;
 }
 
@@ -38,7 +38,6 @@ function ConnectionRow({ item, index, editable, instructions, remove, rowRef, ha
     </div>
     <div className="order-name">
       <Text size="sm" fw={600}>{item.name}</Text>
-      <span className="code-tag">{item.tag}</span>
     </div>
     {editable && <ActionIcon type="button" variant="subtle" color="gray" size={34}
       aria-label={`Убрать ${item.name}`} onClick={remove}><X size={15} /></ActionIcon>}
@@ -46,7 +45,7 @@ function ConnectionRow({ item, index, editable, instructions, remove, rowRef, ha
 }
 
 export function SortableConnections({ title, items, editable, onChange }: {
-  title: string; items: Connection[]; editable: boolean; onChange: (tags: string[]) => void;
+  title: string; items: Connection[]; editable: boolean; onChange: (inboundIds: string[]) => void;
 }) {
   const instructions = useId();
   const [announcement, setAnnouncement] = useState('');
@@ -55,18 +54,18 @@ export function SortableConnections({ title, items, editable, onChange }: {
   return <DragDropProvider onDragEnd={event => {
     const { source } = event.operation;
     if (!editable || event.canceled || !isSortable(source)) return;
-    const from = items.findIndex(item => item.tag === source.id);
+    const from = items.findIndex(item => item.id === source.id);
     const to = source.index;
     if (from < 0 || to < 0 || to >= items.length || from === to) return;
-    const next = items.map(item => item.tag);
+    const next = items.map(item => item.id);
     next.splice(to, 0, next.splice(from, 1)[0]);
     onChange(next);
     setAnnouncement(`${items[from].name}, позиция ${to + 1} из ${items.length}`);
   }}>
     <ol className="order-list" aria-label={title}>
-      {items.map((item, index) => <Row key={item.tag} item={item} index={index}
+      {items.map((item, index) => <Row key={item.id} item={item} index={index}
         editable={editable} instructions={instructions}
-        remove={() => onChange(items.filter(other => other.tag !== item.tag).map(other => other.tag))} />)}
+        remove={() => onChange(items.filter(other => other.id !== item.id).map(other => other.id))} />)}
     </ol>
     <span className="visually-hidden" id={instructions}>Пробел — поднять. Стрелки вверх и вниз — переместить. Пробел — положить. Escape — отменить.</span>
     <span className="visually-hidden" role="status">{announcement}</span>

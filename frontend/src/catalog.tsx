@@ -25,7 +25,6 @@ import {
   ChevronDown,
   CircleAlert,
   ExternalLink,
-  History,
   Layers3,
   Pencil,
   Plus,
@@ -37,10 +36,10 @@ import {
 } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useAdmin, useCreation, useDraftForm, useOperation } from "./admin";
-import { errorMessage, formatDate, subscriptionTypeValue } from "./api";
+import { errorMessage, formatDate, profileValue } from "./api";
 import type {
-  Change,
-  ChangeKind,
+  EntityChange,
+  EntityData,
   ConfigurationView,
   ExternalInbound,
   Node,
@@ -48,16 +47,20 @@ import type {
   NodeInbound,
   Provider,
   ProviderEntry,
+  SelectorKind,
 } from "./api";
-import { changeKey, prepareDraft } from "./draft";
+import { entityChangeKey, prepareDraft } from "./draft";
+import { HistoryLink } from "./history";
 import {
+  clientName,
   CodeTag,
   Empty,
   FormActions,
   inboundOptions,
+  nodeName,
   Notice,
   PageHeading,
-  subscriptionTypePath,
+  subscriptionProfilePath,
 } from "./common";
 
 type CatalogSection = "inbounds" | "nodes" | "providers";
@@ -88,22 +91,10 @@ function catalogInbounds(state: ConfigurationView): CatalogInbound[] {
   ];
 }
 
-function providerReference(
-  uri?: string,
-): { provider: string; query: string } | undefined {
-  if (!uri?.startsWith("@")) return undefined;
-  const separator = uri.indexOf(":");
-  return { provider: uri.slice(1, separator), query: uri.slice(separator + 1) };
-}
-
-function nodeName(node: Node): string {
-  return node.label || node.host;
-}
-
 interface Editing {
   section: CatalogSection;
-  key?: string;
-  nodeId?: number;
+  id?: string;
+  nodeId?: string;
   removing?: boolean;
 }
 
@@ -127,7 +118,7 @@ export function CatalogPage() {
   const resumed: Editing | undefined = resumedRemoval
     ? {
         section,
-        key: resumedRemoval.slice(`remove/${section}/`.length),
+        id: resumedRemoval.slice(`remove/${section}/`.length),
         removing: true,
       }
     : createPending
@@ -137,7 +128,7 @@ export function CatalogPage() {
   const close = () => setEditing(undefined);
 
   const editorKey = selected
-    ? `${section}/${selected.key ?? "new"}/${selected.nodeId ?? ""}/${selected.removing ?? ""}`
+    ? `${section}/${selected.id ?? "new"}/${selected.nodeId ?? ""}/${selected.removing ?? ""}`
     : "";
   const removing = selected?.removing;
   useEffect(() => {
@@ -192,10 +183,10 @@ export function CatalogPage() {
             className="catalog-editor"
             key={editorKey}
           >
-            {selected.removing && selected.key !== undefined ? (
+            {selected.removing && selected.id !== undefined ? (
               <RemoveCatalog
                 section={section}
-                itemKey={selected.key}
+                itemId={selected.id}
                 close={close}
               />
             ) : (
@@ -203,7 +194,7 @@ export function CatalogPage() {
                 {section === "inbounds" && (
                   <InboundForm
                     inbound={inbounds.find(
-                      ({ record }) => record.tag === selected.key,
+                      ({ record }) => record.id === selected.id,
                     )}
                     nodeId={selected.nodeId}
                     close={close}
@@ -212,7 +203,7 @@ export function CatalogPage() {
                 {section === "nodes" && (
                   <NodeForm
                     node={state.config.nodes.find(
-                      (node) => String(node.id) === selected.key,
+                      (node) => node.id === selected.id,
                     )}
                     close={close}
                   />
@@ -220,7 +211,7 @@ export function CatalogPage() {
                 {section === "providers" && (
                   <ProviderForm
                     provider={state.config.externalSubscriptions.find(
-                      (provider) => provider.name === selected.key,
+                      (provider) => provider.id === selected.id,
                     )}
                     close={close}
                   />
@@ -243,15 +234,15 @@ export function CatalogPage() {
           <CatalogList empty="Подключения не найдены">
             {inbounds
               .filter(({ node, record }) =>
-                contains(record.tag, record.label, node ? nodeName(node) : ""),
+                contains(record.label, node ? nodeName(node) : ""),
               )
               .map((inbound) => (
                 <InboundRow
-                  key={inbound.record.tag}
+                  key={inbound.record.id}
                   value={inbound}
-                  edit={() => edit({ section, key: inbound.record.tag })}
+                  edit={() => edit({ section, id: inbound.record.id })}
                   remove={() =>
-                    edit({ section, key: inbound.record.tag, removing: true })
+                    edit({ section, id: inbound.record.id, removing: true })
                   }
                 />
               ))}
@@ -278,6 +269,7 @@ export function CatalogPage() {
                   }
                   actions={
                     <>
+                      <HistoryLink filter={{ nodeId: node.id }}>История узла</HistoryLink>
                       <Button
                         size="compact-xs"
                         variant="subtle"
@@ -288,11 +280,11 @@ export function CatalogPage() {
                         Добавить подключение
                       </Button>
                       <CatalogActions
-                        edit={() => edit({ section, key: String(node.id) })}
+                        edit={() => edit({ section, id: node.id })}
                         remove={() =>
                           edit({
                             section,
-                            key: String(node.id),
+                            id: node.id,
                             removing: true,
                           })
                         }
@@ -309,11 +301,11 @@ export function CatalogPage() {
               .filter((provider) => contains(provider.name))
               .map((provider) => (
                 <ProviderRow
-                  key={provider.name}
+                  key={provider.id}
                   provider={provider}
-                  edit={() => edit({ section, key: provider.name })}
+                  edit={() => edit({ section, id: provider.id })}
                   remove={() =>
-                    edit({ section, key: provider.name, removing: true })
+                    edit({ section, id: provider.id, removing: true })
                   }
                 />
               ))}
@@ -411,7 +403,7 @@ function ProviderRow({
 }) {
   const { state, live, refreshProvider } = useAdmin();
   const operation = useOperation();
-  const entries = state.resolved[provider.name] ?? [];
+  const entries = state.resolved[provider.id] ?? [];
   const updated = entries[0]?.updatedAt;
   return (
     <div>
@@ -442,11 +434,11 @@ function ProviderRow({
               loading={operation.busy}
               disabled={
                 !live.config.externalSubscriptions.some(
-                  (item) => item.name === provider.name,
+                  (item) => item.id === provider.id,
                 )
               }
               onClick={() =>
-                void operation.run(() => refreshProvider(provider.name))
+                void operation.run(() => refreshProvider(provider.id))
               }
             >
               Обновить источник
@@ -476,13 +468,13 @@ function InboundRow({
   const { state } = useAdmin();
   const { record, node } = value;
   const [expanded, setExpanded] = useState(false);
-  const provider =
-    !node && "uri" in record ? providerReference(record.uri) : undefined;
-  const match = state.matches[record.tag];
+  const feedId = "feedId" in record ? record.feedId : undefined;
+  const provider = state.config.externalSubscriptions.find(({ id }) => id === feedId);
+  const match = state.matches[record.id];
   const source = node
     ? `3x-ui · ${nodeName(node)}`
-    : provider
-      ? `Источник · ${provider.provider}`
+    : feedId
+      ? provider?.name ?? "Внешний источник"
       : "Статическая ссылка";
 
   return (
@@ -493,7 +485,6 @@ function InboundRow({
         description={
           <Stack gap={5}>
             <Group gap={7}>
-              <CodeTag>{record.tag}</CodeTag>
               <Text size="xs" c="dimmed" className="break-anywhere">
                 {source}
               </Text>
@@ -508,7 +499,7 @@ function InboundRow({
                 </Badge>
               )}
             </Group>
-            {provider && (
+            {feedId && (
               <Text size="xs" c={match ? "dimmed" : "orange.9"}>
                 {match
                   ? `Совпадение: ${match.label}`
@@ -529,42 +520,33 @@ function InboundRow({
             >
               Кто использует
             </Button>
-            <Button
-              component={Link}
-              to={`/history?tag=${encodeURIComponent(record.tag)}`}
-              size="compact-xs"
-              variant="subtle"
-              color="gray"
-              leftSection={<History size={13} />}
-            >
-              История подключения
-            </Button>
+            <HistoryLink filter={{ inboundId: record.id }}>История подключения</HistoryLink>
             <CatalogActions edit={edit} remove={remove} />
           </>
         }
       />
       {expanded && (
         <div className="catalog-expanded">
-          <Assignments tags={[record.tag]} />
+          <Assignments inboundIds={[record.id]} />
         </div>
       )}
     </div>
   );
 }
 
-function Assignments({ tags }: { tags: string[] }) {
+function Assignments({ inboundIds }: { inboundIds: string[] }) {
   const { state } = useAdmin();
   const { clients, subscriptionTypes } = state.config;
   const contains = (assigned: string[]) =>
-    tags.some((tag) => assigned.includes(tag));
+    inboundIds.some((id) => assigned.includes(id));
   const defaults = Object.entries(subscriptionTypes).filter(([, type]) =>
-    contains(type.inboundTags),
+    contains(type.inboundIds),
   );
   const consumers = clients.flatMap((client) => {
-    const typeIds = Object.entries(state.effective[client.id] ?? {})
+    const profileIds = Object.entries(state.effective[client.id] ?? {})
       .filter(([, assigned]) => contains(assigned))
-      .map(([typeId]) => typeId);
-    return typeIds.length ? [{ client, typeIds }] : [];
+      .map(([profileId]) => profileId);
+    return profileIds.length ? [{ client, profileIds }] : [];
   });
   return (
     <Stack gap={8}>
@@ -573,8 +555,8 @@ function Assignments({ tags }: { tags: string[] }) {
           <Text size="sm" fw={600}>
             Подключения по умолчанию
           </Text>
-          {defaults.map(([typeId, type]) => (
-            <Badge key={typeId} variant="light">
+          {defaults.map(([profileId, type]) => (
+            <Badge key={profileId} variant="light">
               {type.label}
             </Badge>
           ))}
@@ -587,24 +569,24 @@ function Assignments({ tags }: { tags: string[] }) {
       ) : (
         <Table verticalSpacing={5} withRowBorders={false}>
           <Table.Tbody>
-            {consumers.map(({ client: { id, comment }, typeIds }) => (
-              <Table.Tr key={id}>
+            {consumers.map(({ client, profileIds }) => (
+              <Table.Tr key={client.id}>
                 <Table.Td>
                   <Link
-                    to={subscriptionTypePath(
-                      `/clients/${encodeURIComponent(id)}`,
-                      typeIds[0],
+                    to={subscriptionProfilePath(
+                      `/clients/${encodeURIComponent(client.id)}`,
+                      profileIds[0],
                     )}
                     className="consumer-link"
                   >
-                    {comment || id}
+                    {clientName(client)}
                   </Link>
                 </Table.Td>
                 <Table.Td>
                   <Group gap={5}>
-                    {typeIds.map((typeId) => (
-                      <Badge key={typeId} color="gray" variant="light">
-                        {subscriptionTypeValue(subscriptionTypes, typeId)?.label ?? typeId}
+                    {profileIds.map((profileId) => (
+                      <Badge key={profileId} color="gray" variant="light">
+                        {profileValue(subscriptionTypes, profileId)?.label ?? profileId}
                       </Badge>
                     ))}
                   </Group>
@@ -620,32 +602,32 @@ function Assignments({ tags }: { tags: string[] }) {
 
 function RemoveCatalog({
   section,
-  itemKey,
+  itemId,
   close,
 }: {
   section: CatalogSection;
-  itemKey: string;
+  itemId: string;
   close: () => void;
 }) {
   const { state, stage } = useAdmin();
   const removal = useDraftForm(
-    `remove/${section}/${itemKey}`,
+    `remove/${section}/${itemId}`,
     { replacement: null as string | null },
     () => ({ issue: "Завершите подготовку удаления в каталоге." }),
   );
   const { replacement } = removal.value;
   const inbounds = catalogInbounds(state);
   const affected = inbounds.filter(({ record, node }) => {
-    if (section === "inbounds") return record.tag === itemKey;
-    if (section === "nodes") return String(node?.id) === itemKey;
+    if (section === "inbounds") return record.id === itemId;
+    if (section === "nodes") return node?.id === itemId;
     return (
       !node &&
-      "uri" in record &&
-      providerReference(record.uri)?.provider === itemKey
+      "feedId" in record &&
+      record.feedId === itemId
     );
   });
-  const tags = affected.map(({ record }) => record.tag);
-  const kind: ChangeKind =
+  const inboundIds = affected.map(({ record }) => record.id);
+  const kind =
     section === "inbounds"
       ? "delete-inbound"
       : section === "nodes"
@@ -655,18 +637,18 @@ function RemoveCatalog({
     section === "inbounds"
       ? affected[0]?.record.label
       : section === "nodes"
-        ? state.config.nodes.find((node) => String(node.id) === itemKey)?.host
-        : itemKey;
-  const title = `Удалить ${section === "inbounds" ? "подключение" : section === "nodes" ? "узел" : "источник"} «${name ?? itemKey}»?`;
+        ? state.config.nodes.find((node) => node.id === itemId)?.host
+        : state.config.externalSubscriptions.find(({ id }) => id === itemId)?.name;
+  const title = `Удалить ${section === "inbounds" ? "подключение" : section === "nodes" ? "узел" : "источник"} «${name ?? itemId}»?`;
   const replacements = inboundOptions(state.config).filter(
-    (option) => !tags.includes(option.value),
+    (option) => !inboundIds.includes(option.value),
   );
 
   return (
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        stage({ kind, key: itemKey, replacement: replacement ?? undefined });
+        stage({ kind, id: itemId, replacement: replacement ?? undefined });
         removal.reset();
         close();
       }}
@@ -675,16 +657,16 @@ function RemoveCatalog({
         <Title order={2} size="h4">
           {title}
         </Title>
-        {tags.length > 0 && (
+        {inboundIds.length > 0 && (
           <>
             <Group gap={6}>
               {affected.map(({ record }) => (
-                <CodeTag key={record.tag}>
-                  {record.label} · {record.tag}
+                <CodeTag key={record.id}>
+                  {record.label}
                 </CodeTag>
               ))}
             </Group>
-            <Assignments tags={tags} />
+            <Assignments inboundIds={inboundIds} />
             <Select
               label="Замена в подписках"
               placeholder="Удалить из подписок без замены"
@@ -712,12 +694,12 @@ function RemoveCatalog({
 
 function useDiscovery<T>(
   path: string,
-  currentBody: { key?: string; data?: object; query?: string },
+  currentBody: { id?: string; data?: object; selectorKind?: SelectorKind; selector?: string },
 ) {
   const { request, draft } = useAdmin();
   const [feedback, setFeedback] = useState<{
     body: string;
-    key?: string;
+    id?: string;
     value?: T;
     error?: string;
   }>();
@@ -734,9 +716,9 @@ function useDiscovery<T>(
         ...currentBody,
         draft: envelope?.changes.length ? envelope : undefined,
       });
-      setFeedback({ body, key: currentBody.key, value });
+      setFeedback({ body, id: currentBody.id, value });
     } catch (failure) {
-      setFeedback({ body, key: currentBody.key, error: errorMessage(failure) });
+      setFeedback({ body, id: currentBody.id, error: errorMessage(failure) });
     } finally {
       setBusy(false);
     }
@@ -744,74 +726,79 @@ function useDiscovery<T>(
 
   return {
     value: feedback?.body === body ? feedback.value : undefined,
-    cached: feedback?.key === currentBody.key ? feedback?.value : undefined,
+    cached: feedback?.id === currentBody.id ? feedback?.value : undefined,
     error: feedback?.body === body ? feedback.error : undefined,
     busy,
     run,
   };
 }
 
-function useCatalogForm<T extends object>(
-  kind: "node" | "inbound" | "provider",
-  key: string | undefined,
+function useCatalogForm<T extends object, K extends "node" | "inbound" | "provider">(
+  kind: K,
+  id: string | undefined,
   initial: T,
-  asData: (values: T, edits: Partial<T>) => object | undefined,
+  asData: (values: T, edits: Partial<T>) => EntityData[K] | undefined,
 ) {
   const { stage } = useAdmin();
-  const creation = useCreation(kind, key);
+  const creation = useCreation(kind, id);
   const nouns = {
     node: ["nodes", "узел"],
     inbound: ["inbounds", "подключение"],
     provider: ["providers", "источник"],
   };
   const [section, noun] = nouns[kind];
-  const formKey = key
-    ? changeKey(creation ?? { kind, key })
+  const formKey = id
+    ? entityChangeKey(kind, id)
     : `create/${section}`;
 
-  function build(values: T, edits: Partial<T>): Change | undefined {
+  const form = useDraftForm(formKey, initial, (values, edits) => {
+    if (!id) return { issue: `Добавьте ${noun} в черновик.` };
     const data = asData(values, edits);
-    if (!data) return undefined;
+    if (!data)
+      return {
+        change: creation as EntityChange | undefined,
+        issue: "Заполните обязательные поля.",
+      };
     const patch = Object.fromEntries(
       Object.entries(data).filter(([, value]) => value !== undefined),
     );
-    if (!creation) return { kind, key, data: patch };
-    const next = { ...creation.data, ...patch };
-    if (kind === "inbound" && next.nodeId != null) delete next.uri;
-    if (kind === "inbound" && next.nodeId == null) {
-      delete next.xuiInboundId;
-      delete next.xuiFallbackClientEmail;
+    if (!creation && !Object.keys(patch).length) return {};
+    const change = {
+      kind: creation ? `create-${kind}` : kind,
+      id,
+      data: { ...creation?.data, ...patch },
+    } as EntityChange;
+    if (change.kind === "create-inbound") {
+      const inbound = change.data;
+      if (inbound.nodeId || Object.hasOwn(patch, "feedId")) {
+        delete inbound.uri;
+      }
+      if (inbound.nodeId || Object.hasOwn(patch, "uri")) {
+        delete inbound.feedId;
+        delete inbound.selectorKind;
+        delete inbound.selector;
+      }
+      if (!inbound.nodeId) {
+        delete inbound.xuiInboundId;
+        delete inbound.xuiFallbackClientEmail;
+      }
     }
-    return { ...creation, data: next };
-  }
-
-  const form = useDraftForm(formKey, initial, (values, edits) => {
-    if (!key) return { issue: `Добавьте ${noun} в черновик.` };
-    const change = build(values, edits);
-    if (!change)
-      return {
-        change: creation,
-        issue: `Заполните обязательные поля для записи «${key}».`,
-      };
-    return Object.keys(change.data ?? {}).length ? { change } : {};
+    return { change };
   });
+
+  const data = asData(form.value, form.edits);
 
   function submit(event: FormEvent<HTMLFormElement>, close: () => void) {
     event.preventDefault();
-    if (!key) {
-      const change = build(form.value, form.edits);
-      if (!change) return;
-      stage(change);
+    if (!id) {
+      if (!data) return;
+      stage({ kind: `create-${kind}`, id: crypto.randomUUID(), data } as EntityChange);
       form.reset();
     }
     close();
   }
 
-  return {
-    ...form,
-    submit,
-    valid: asData(form.value, form.edits) !== undefined,
-  };
+  return { ...form, submit, data, valid: data !== undefined };
 }
 
 function CatalogFormActions({
@@ -841,14 +828,7 @@ function CatalogFormActions({
 }
 
 function NodeForm({ node, close }: { node?: Node; close: () => void }) {
-  const { state, live } = useAdmin();
-  const nextId =
-    Math.max(
-      0,
-      ...live.config.nodes.map((item) => item.id),
-      ...state.config.nodes.map((item) => item.id),
-    ) + 1;
-  const key = node && String(node.id);
+  const id = node?.id;
   const initial = {
     host: node?.host ?? "",
     port: (node?.port ?? 443) as number | string,
@@ -880,7 +860,6 @@ function NodeForm({ node, close }: { node?: Node; close: () => void }) {
     )
       return undefined;
     return {
-      id: node ? undefined : nextId,
       host: !node || edits.host !== undefined ? host.trim() : undefined,
       port: !node || edits.port !== undefined ? port : undefined,
       basePath: edits.path !== undefined ? path : undefined,
@@ -892,12 +871,12 @@ function NodeForm({ node, close }: { node?: Node; close: () => void }) {
     };
   }
 
-  const form = useCatalogForm("node", key, initial, asData);
+  const form = useCatalogForm("node", id, initial, asData);
   const { host, port, path, scheme, label, token, fallback } =
     form.value;
   const discovery = useDiscovery<{ inbounds: NodeEntry[] }>("/discover/node", {
-    key,
-    data: asData(form.value, form.edits),
+    id,
+    data: form.data,
   });
   const discovered = discovery.value?.inbounds;
 
@@ -981,7 +960,7 @@ function NodeForm({ node, close }: { node?: Node; close: () => void }) {
             loading={discovery.busy}
             onClick={() => void discovery.run()}
           >
-            Проверить подключение
+            Проверить доступ к панели
           </Button>
         </Group>
         {discovery.error && <Notice>{discovery.error}</Notice>}
@@ -989,10 +968,10 @@ function NodeForm({ node, close }: { node?: Node; close: () => void }) {
           <Alert
             color="ink"
             icon={<Check size={17} />}
-            title="Подключение работает"
+            title="Панель доступна"
             role="status"
           >
-            Inbounds в 3x-ui: {discovered.length}
+            Входы 3x-ui: {discovered.length}
           </Alert>
         )}
         <CatalogFormActions
@@ -1021,11 +1000,10 @@ function ProviderForm({
   close: () => void;
 }) {
   const { state } = useAdmin();
-  const key = provider?.name;
+  const id = provider?.id;
   const occupied = (name: string) =>
-    !provider &&
     state.config.externalSubscriptions.some(
-      (item) => item.name === name.trim(),
+      (item) => item.id !== id && item.name === name.trim(),
     );
   const initial = {
     name: provider?.name ?? "",
@@ -1047,7 +1025,7 @@ function ProviderForm({
     )
       return undefined;
     return {
-      name: provider ? undefined : name.trim(),
+      name: !provider || edits.name !== undefined ? name.trim() : undefined,
       url: url.trim() || undefined,
       updateInterval:
         !provider || edits.interval !== undefined ? interval : undefined,
@@ -1055,11 +1033,11 @@ function ProviderForm({
     };
   }
 
-  const form = useCatalogForm("provider", key, initial, asData);
+  const form = useCatalogForm("provider", id, initial, asData);
   const { name, url, interval, filter } = form.value;
   const discovery = useDiscovery<ProviderDiscovery>("/discover/provider", {
-    key,
-    data: asData(form.value, form.edits),
+    id,
+    data: form.data,
   });
   const discovered = discovery.value?.entries;
 
@@ -1078,7 +1056,6 @@ function ProviderForm({
               form.update({ name: event.currentTarget.value })
             }
             required
-            readOnly={!!provider}
             autoFocus
           />
           <NumberInput
@@ -1090,7 +1067,7 @@ function ProviderForm({
             required
           />
           <PasswordInput
-            label="URL подписки провайдера"
+            label="Ссылка подписки"
             value={url}
             onChange={(event) =>
               form.update({ url: event.currentTarget.value })
@@ -1169,38 +1146,37 @@ function ProviderEntries({ entries }: { entries: ProviderEntry[] }) {
   );
 }
 
+type InboundSource = "node" | "static" | "provider";
+
 function InboundForm({
   inbound,
   nodeId: initialNodeId,
   close,
 }: {
   inbound?: CatalogInbound;
-  nodeId?: number;
+  nodeId?: string;
   close: () => void;
 }) {
-  const { state } = useAdmin();
+  const { state, live } = useAdmin();
   const existing = inbound?.record;
   const origin = inbound?.node;
-  const reference =
-    existing && "uri" in existing ? providerReference(existing.uri) : undefined;
-  const initialType =
-    origin || !existing ? "node" : reference ? "provider" : "static";
-  const initialEntry =
-    existing && "xuiInboundId" in existing ? existing.xuiInboundId : undefined;
+  const reference = existing && "feedId" in existing && existing.feedId ? existing : undefined;
+  const initialType: InboundSource = origin || !existing ? "node" : reference ? "provider" : "static";
+  const initialEntry = existing && "xuiInboundId" in existing ? existing.xuiInboundId : undefined;
   const catalog = catalogInbounds(state);
-  const duplicateTag = (tag: string) =>
-    !existing && catalog.some(({ record }) => record.tag === tag.trim());
   const duplicateLabel = (label: string) =>
     catalog.some(
-      ({ record }) =>
-        record.tag !== existing?.tag && record.label === label.trim(),
+      ({ record }) => record.id !== existing?.id && record.label === label.trim(),
     );
+  const creation = useCreation("inbound", existing?.id);
+  const hasStaticLink = creation
+    ? Boolean(creation.data.uri)
+    : live.config.externalInbounds.some(({ id, feedId }) => id === existing?.id && !feedId);
   const initial = {
-    type: initialType as string,
-    tag: existing?.tag ?? "",
+    type: initialType,
     label: existing?.label ?? "",
-    nodeId: String(origin?.id ?? initialNodeId ?? ""),
-    entryId: initialEntry ? String(initialEntry) : "",
+    nodeId: origin?.id ?? initialNodeId ?? "",
+    entryId: initialEntry === undefined ? "" : String(initialEntry),
     fallback:
       existing && "xuiFallbackClientEmail" in existing
         ? (existing.xuiFallbackClientEmail ?? "")
@@ -1208,107 +1184,61 @@ function InboundForm({
     uri: "",
     critical: existing?.critical ?? false,
     outage: existing?.outage ?? false,
-    provider: reference?.provider ?? "",
-    selection: reference?.query.startsWith("~") ? "rule" : "entry",
-    slug: reference?.query.startsWith("~") ? "" : (reference?.query ?? ""),
-    rule: reference?.query.startsWith("~") ? reference.query.slice(1) : "",
+    feedId: reference?.feedId ?? "",
+    selectorKind: reference?.selectorKind ?? ("slug" as const),
+    slug: reference?.selectorKind === "slug" ? reference.selector : "",
+    rule: reference?.selectorKind === "regex" ? reference.selector : "",
   };
 
-  function asData(values: typeof initial, edits: Partial<typeof initial>) {
-    const {
-      type,
-      tag,
-      label,
-      nodeId,
-      entryId,
-      fallback,
-      uri,
-      critical,
-      outage,
-      provider,
-    } = values;
-    const query = referenceQuery(values);
-    const fixedStatic =
-      !!existing && initialType === "static" && type === "static";
-    const validSource =
-      type === "node"
-        ? nodeId && entryId
-        : type === "provider"
-          ? provider && query
-          : uri.trim() || fixedStatic;
-    if (
-      !validSource ||
-      !tag.trim() ||
-      !label.trim() ||
-      duplicateTag(tag) ||
-      duplicateLabel(label)
-    )
-      return undefined;
-    const sourceEdited =
-      !existing || edits.type !== undefined || edits.nodeId !== undefined;
-    const providerEdited =
-      sourceEdited ||
-      edits.provider !== undefined ||
-      edits.selection !== undefined ||
-      edits.slug !== undefined ||
-      edits.rule !== undefined;
-    const providerUri = `@${provider}:${query}`;
-    return {
-      tag: existing ? undefined : tag.trim(),
+  function asData(values: typeof initial, edits: Partial<typeof initial>): EntityData["inbound"] | undefined {
+    const { type, label, nodeId, entryId, fallback, uri, critical, outage, feedId, selectorKind } = values;
+    if (!label.trim() || duplicateLabel(label)) return undefined;
+
+    const base = {
       label: !existing || edits.label !== undefined ? label.trim() : undefined,
       critical: edits.critical !== undefined ? critical : undefined,
       outage: edits.outage !== undefined ? outage : undefined,
-      nodeId: sourceEdited
-        ? type === "node"
-          ? Number(nodeId)
-          : null
-        : undefined,
-      xuiInboundId:
-        type === "node" && (sourceEdited || edits.entryId !== undefined)
-          ? Number(entryId)
-          : undefined,
-      xuiFallbackClientEmail:
-        type === "node" && (sourceEdited || edits.fallback !== undefined)
-          ? fallback || null
-          : undefined,
-      uri:
-        type === "provider" && providerEdited
-          ? providerUri
-          : type === "static"
-            ? uri.trim() || undefined
-            : undefined,
+    };
+    const sourceEdited = !existing || edits.type !== undefined || edits.nodeId !== undefined;
+    if (type === "node") {
+      if (!nodeId || !entryId) return undefined;
+      return {
+        ...base,
+        nodeId: sourceEdited ? nodeId : undefined,
+        xuiInboundId: sourceEdited || edits.entryId !== undefined ? Number(entryId) : undefined,
+        xuiFallbackClientEmail: sourceEdited || edits.fallback !== undefined ? fallback || null : undefined,
+      };
+    }
+    if (type === "static") {
+      if (!uri.trim() && !hasStaticLink) return undefined;
+      return { ...base, nodeId: sourceEdited ? null : undefined, uri: uri.trim() || undefined };
+    }
+    const selector = selectorKind === "slug" ? values.slug : values.rule.trim();
+    if (!feedId || !selector) return undefined;
+    const selectorEdited = sourceEdited || edits.feedId !== undefined ||
+      edits.selectorKind !== undefined || edits.slug !== undefined || edits.rule !== undefined;
+    return {
+      ...base,
+      nodeId: sourceEdited ? null : undefined,
+      ...(selectorEdited && { feedId, selectorKind, selector }),
     };
   }
 
-  const form = useCatalogForm("inbound", existing?.tag, initial, asData);
-  const {
-    type,
-    tag,
-    label,
-    nodeId,
-    entryId,
-    fallback,
-    uri,
-    critical,
-    outage,
-    provider,
-    selection,
-    slug,
-    rule,
-  } = form.value;
-  const query = referenceQuery(form.value);
+  const form = useCatalogForm("inbound", existing?.id, initial, asData);
+  const { type, label, nodeId, entryId, fallback, uri, critical, outage, feedId, selectorKind, slug, rule } = form.value;
+  const selector = selectorKind === "slug" ? slug : rule.trim();
   const nodeDiscovery = useDiscovery<{ inbounds: NodeEntry[] }>(
     "/discover/node",
-    { key: nodeId },
+    { id: nodeId },
   );
   const providerDiscovery = useDiscovery<ProviderDiscovery>(
     "/discover/provider",
-    { key: provider, query: query || undefined },
+    { id: feedId, ...(selector && { selectorKind, selector }) },
   );
   const nodeEntries = nodeDiscovery.value?.inbounds ?? [];
   const providerPreview = providerDiscovery.value;
   const cachedProviderEntries =
-    providerDiscovery.cached?.entries ?? state.resolved[provider] ?? [];
+    providerDiscovery.cached?.entries ?? state.resolved[feedId] ?? [];
   const providerEntries = cachedProviderEntries.map((entry) => ({
     value: entry.slug,
     label: `${entry.label} · ${entry.slug}`,
@@ -1320,7 +1250,7 @@ function InboundForm({
     label: `${entry.remark || "Без названия"} · ${entry.protocol} · #${entry.id}`,
   }));
   if (entryId && !nodeOptions.some((entry) => entry.value === entryId))
-    nodeOptions.push({ value: entryId, label: `Inbound #${entryId}` });
+    nodeOptions.push({ value: entryId, label: `Вход 3x-ui #${entryId}` });
   const nameField =
     type === "provider"
       ? {
@@ -1335,12 +1265,10 @@ function InboundForm({
               "Если в ссылке уже есть подпись, она сохранится. Иначе клиент увидит название из каталога. Ссылки vpn:// передаются без изменений.",
           }
         : { label: "Название" };
-  const fixedStatic =
-    !!existing && initialType === "static" && type === "static";
   const match = providerPreview
     ? providerPreview.match
-    : reference?.provider === provider && reference.query === query
-      ? state.matches[tag]
+    : reference?.feedId === feedId && reference.selectorKind === selectorKind && reference.selector === selector
+      ? state.matches[reference.id]
       : undefined;
   const fetching = providerDiscovery.busy || nodeDiscovery.busy;
 
@@ -1363,22 +1291,12 @@ function InboundForm({
             required
             autoFocus
           />
-          <TextInput
-            label="Тег"
-            error={duplicateTag(tag) ? "Тег уже используется." : undefined}
-            value={tag}
-            onChange={(event) =>
-              form.update({ tag: event.currentTarget.value })
-            }
-            required
-            readOnly={!!existing}
-          />
         </SimpleGrid>
         <Select
           label="Источник подключения"
           value={type}
           allowDeselect={false}
-          onChange={(value) => form.update({ type: value ?? initialType })}
+          onChange={(value) => form.update({ type: value === "node" || value === "static" || value === "provider" ? value : initialType })}
           data={[
             { value: "node", label: "Узел 3x-ui" },
             { value: "static", label: "Статическая ссылка" },
@@ -1393,7 +1311,7 @@ function InboundForm({
                 value={nodeId || null}
                 searchable
                 data={state.config.nodes.map((node) => ({
-                  value: String(node.id),
+                  value: node.id,
                   label: nodeName(node),
                 }))}
                 nothingFoundMessage="Узлы не найдены"
@@ -1403,19 +1321,19 @@ function InboundForm({
                 required
               />
               <Select
-                label="Inbound 3x-ui"
+                label="Вход 3x-ui"
                 value={entryId || null}
                 searchable
                 data={nodeOptions}
                 onChange={(value) => form.update({ entryId: value ?? "" })}
                 disabled={!nodeId}
-                placeholder="Выберите inbound"
-                nothingFoundMessage="Сначала загрузите inbounds"
+                placeholder="Выберите вход"
+                nothingFoundMessage="Сначала загрузите входы 3x-ui"
                 required
               />
             </SimpleGrid>
             <TextInput
-              label="Резервный клиент для этого inbound"
+              label="Резервный клиент для этого входа"
               value={fallback}
               onChange={(event) =>
                 form.update({ fallback: event.currentTarget.value })
@@ -1429,13 +1347,13 @@ function InboundForm({
                 loading={nodeDiscovery.busy}
                 onClick={() => void nodeDiscovery.run()}
               >
-                Загрузить inbounds
+                Загрузить входы 3x-ui
               </Button>
             </Group>
             {nodeDiscovery.error && <Notice>{nodeDiscovery.error}</Notice>}
             {nodeDiscovery.value && nodeEntries.length === 0 && (
               <Alert color="orange" role="status">
-                Узел не вернул inbounds.
+                На панели нет входов.
               </Alert>
             )}
           </>
@@ -1448,9 +1366,9 @@ function InboundForm({
             onChange={(event) =>
               form.update({ uri: event.currentTarget.value })
             }
-            required={!fixedStatic}
+            required={!hasStaticLink}
             description={
-              fixedStatic ? "Пустое поле сохраняет текущую ссылку." : undefined
+              hasStaticLink ? "Пустое поле сохраняет текущую ссылку." : undefined
             }
             autoComplete="off"
             minRows={2}
@@ -1461,12 +1379,10 @@ function InboundForm({
             <SimpleGrid cols={{ base: 1, md: 2 }}>
               <Select
                 label="Внешний источник"
-                value={provider || null}
-                data={state.config.externalSubscriptions.map(
-                  (item) => item.name,
-                )}
+                value={feedId || null}
+                data={state.config.externalSubscriptions.map(({ id, name }) => ({ value: id, label: name }))}
                 onChange={(value) =>
-                  form.update({ provider: value ?? "", slug: "" })
+                  form.update({ feedId: value ?? "", slug: "" })
                 }
                 required
                 searchable
@@ -1474,25 +1390,25 @@ function InboundForm({
               />
               <Select
                 label="Способ выбора"
-                value={selection}
+                value={selectorKind}
                 onChange={(value) =>
-                  form.update({ selection: value ?? "entry" })
+                  form.update({ selectorKind: value === "regex" ? "regex" : "slug" })
                 }
                 allowDeselect={false}
                 data={[
-                  { value: "entry", label: "Конкретная запись" },
-                  { value: "rule", label: "Первое совпадение по правилу" },
+                  { value: "slug", label: "Конкретная запись" },
+                  { value: "regex", label: "Первое совпадение по правилу" },
                 ]}
               />
             </SimpleGrid>
-            {selection === "entry" ? (
+            {selectorKind === "slug" ? (
               <Select
                 label="Запись источника"
                 value={slug || null}
                 onChange={(value) => form.update({ slug: value ?? "" })}
                 data={providerEntries}
                 searchable
-                disabled={!provider}
+                disabled={!feedId}
                 nothingFoundMessage="Загрузите записи источника"
                 required
               />
@@ -1512,17 +1428,17 @@ function InboundForm({
               <Button
                 variant="default"
                 leftSection={<Radio size={16} />}
-                disabled={!provider}
+                disabled={!feedId}
                 loading={providerDiscovery.busy}
                 onClick={() => void providerDiscovery.run()}
               >
-                {query ? "Проверить совпадение" : "Загрузить записи"}
+                {selector ? "Проверить совпадение" : "Загрузить записи"}
               </Button>
             </Group>
             {providerDiscovery.error && (
               <Notice>{providerDiscovery.error}</Notice>
             )}
-            {query && match && (
+            {selector && match && (
               <Alert
                 color="ink"
                 icon={<Check size={17} />}
@@ -1532,7 +1448,7 @@ function InboundForm({
                 {match.label} <CodeTag>{match.slug}</CodeTag>
               </Alert>
             )}
-            {query && match === null && (
+            {selector && match === null && (
               <Alert
                 color="orange"
                 icon={<CircleAlert size={17} />}
@@ -1542,7 +1458,7 @@ function InboundForm({
                 появится у провайдера.
               </Alert>
             )}
-            {!query && providerPreview && (
+            {!selector && providerPreview && (
               <ProviderEntries entries={providerPreview.entries} />
             )}
           </>
@@ -1574,16 +1490,4 @@ function InboundForm({
       </Stack>
     </form>
   );
-}
-
-function referenceQuery({
-  selection,
-  rule,
-  slug,
-}: {
-  selection: string;
-  rule: string;
-  slug: string;
-}) {
-  return selection === "entry" ? slug : rule.trim() ? `~${rule.trim()}` : "";
 }

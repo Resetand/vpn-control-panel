@@ -1,16 +1,27 @@
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 
-from storage import seed_store
+from storage import client_id, inbound_id, profile_id, seed_store
 from vpn_control_plane.app import create_app
 from vpn_control_plane.config import Settings
+from vpn_control_plane.data.legacy_identity import legacy_entity_id
 from vpn_control_plane.data.store import ControlPlaneStore
 from vpn_control_plane.external_subscriptions.cache import ResolvedExternalInbound, ResolvedInboundsStore
+from vpn_control_plane.external_subscriptions.service import ExternalSubscriptionService
+
+ONE_ID = client_id("one")
+TWO_ID = client_id("two")
+DEFAULT_ID = profile_id("default")
+CACHED_ID = inbound_id("cached")
+STATIC_ID = inbound_id("static")
+MANAGED_ID = inbound_id("managed")
+FEED_ID = legacy_entity_id("subscription_feed", "upstream")
 
 
 @pytest.fixture
@@ -100,22 +111,22 @@ def test_each_admin_screen_reads_its_projection_without_unrelated_credentials(
         """)
 
     listing = client.get("/admin/api/state", params={"screen": "clients"}).raise_for_status().json()
-    assert [row["id"] for row in listing["config"]["clients"]] == ["one", "two"]
+    assert [row["id"] for row in listing["config"]["clients"]] == [ONE_ID, TWO_ID]
     assert listing["effective"] == full["effective"]
     assert listing["config"]["nodes"] == []
     assert listing["links"] == {}
-    assert "profileTitle" not in listing["config"]["subscriptionTypes"]["default"]
+    assert "profileTitle" not in listing["config"]["subscriptionTypes"][DEFAULT_ID]
 
-    detail = client.get("/admin/api/state", params={"screen": "client", "clientId": "one"}).raise_for_status().json()
-    assert [row["id"] for row in detail["config"]["clients"]] == ["one"]
-    assert detail["links"] == {"one": full["links"]["one"]}
-    assert detail["config"]["nodes"][0]["inbounds"][0]["tag"] == "managed"
+    detail = client.get("/admin/api/state", params={"screen": "client", "clientId": ONE_ID}).raise_for_status().json()
+    assert [row["id"] for row in detail["config"]["clients"]] == [ONE_ID]
+    assert detail["links"] == {ONE_ID: full["links"][ONE_ID]}
+    assert detail["config"]["nodes"][0]["inbounds"][0]["id"] == MANAGED_ID
     assert detail["config"]["externalSubscriptions"] == []
     assert detail["resolved"] == {}
 
     catalog = client.get("/admin/api/state", params={"screen": "catalog"}).raise_for_status().json()
-    assert catalog["matches"] == {"cached": {"slug": "working", "label": "Cached label"}}
-    assert catalog["resolved"]["upstream"][0]["label"] == "Cached label"
+    assert catalog["matches"] == {CACHED_ID: {"slug": "working", "label": "Cached label"}}
+    assert catalog["resolved"][FEED_ID][0]["label"] == "Cached label"
     assert catalog["effective"] == full["effective"]
     assert catalog["links"] == {}
 
@@ -125,40 +136,40 @@ def test_each_admin_screen_reads_its_projection_without_unrelated_credentials(
     assert settings["config"]["externalSubscriptions"] == []
     assert settings["links"] == {}
 
-    history = client.get("/admin/api/state", params={"screen": "history", "clientId": "two"}).raise_for_status().json()
+    history = client.get("/admin/api/state", params={"screen": "history", "clientId": TWO_ID}).raise_for_status().json()
     assert history["revision"] == full["revision"]
-    assert history["config"]["clients"] == [{"id": "two", "comment": "Second client"}]
+    assert history["config"]["clients"] == [{"id": TWO_ID, "xuiEmail": "two", "comment": "Second client"}]
     assert history["config"]["subscriptionTypes"] == {}
     assert history["config"]["nodes"] == []
     assert history["links"] == {}
 
-    tag_history = (
-        client.get("/admin/api/state", params={"screen": "history", "tag": "cached"}).raise_for_status().json()
+    inbound_history = (
+        client.get("/admin/api/state", params={"screen": "history", "inboundId": CACHED_ID}).raise_for_status().json()
     )
-    assert tag_history["config"]["externalInbounds"] == [{"tag": "cached", "label": "Cached inbound"}]
+    assert inbound_history["config"]["externalInbounds"] == [{"id": CACHED_ID, "label": "Cached inbound"}]
 
 
-def test_scoped_draft_keeps_before_labels_and_does_not_change_legacy_preview(
+def test_scoped_draft_keeps_before_labels_and_omits_capability_links(
     admin: tuple[TestClient, ControlPlaneStore],
 ) -> None:
     client, store = admin
     draft = {
         "revision": store.snapshot().revision.id,
         "changes": [
-            {"kind": "inbound", "key": "static", "data": {"tag": "renamed", "label": "New label"}},
-            {"kind": "settings", "data": {"subscriptionTypes": {"default": {"label": "New default"}}}},
+            {"kind": "inbound", "id": STATIC_ID, "data": {"label": "New label"}},
+            {"kind": "settings", "data": {"subscriptionTypes": {DEFAULT_ID: {"label": "New default"}}}},
         ],
     }
 
     scoped = client.post("/admin/api/draft/preview?scoped=true", json=draft).raise_for_status().json()
-    legacy = client.post("/admin/api/draft/preview", json=draft).raise_for_status().json()
+    full = client.post("/admin/api/draft/preview", json=draft).raise_for_status().json()
 
     assert scoped["links"] == {}
-    assert set(legacy["links"]) == {"one", "two"}
-    assert scoped["changes"] == legacy["changes"]
-    assert scoped["config"] == legacy["config"]
-    assert scoped["previousNames"]["static"] == "Static inbound"
-    assert scoped["previousTypeLabels"] == {"default": "Main"}
+    assert set(full["links"]) == {ONE_ID, TWO_ID}
+    assert scoped["changes"] == full["changes"]
+    assert scoped["config"] == full["config"]
+    assert scoped["previousNames"][STATIC_ID] == "Static inbound"
+    assert scoped["previousTypeLabels"] == {DEFAULT_ID: "Main"}
 
 
 @pytest.mark.parametrize("screen", ["history", "client", "catalog"])
@@ -166,5 +177,45 @@ def test_admin_projection_is_valid_with_only_the_fields_read_for_its_screen(
     admin: tuple[TestClient, ControlPlaneStore], screen: str
 ) -> None:
     _, store = admin
-    _, view = store.admin_configuration(screen, client_id="one", tag="cached")
+    _, view = store.admin_configuration(screen, client_id=ONE_ID, inbound_id=CACHED_ID)
     assert type(view).model_validate(view.model_dump(by_alias=True, exclude_none=True)) == view
+
+
+def test_missing_client_card_returns_404_but_creation_view_is_available(
+    admin: tuple[TestClient, ControlPlaneStore],
+) -> None:
+    client, _ = admin
+    assert client.get("/admin/api/state", params={"screen": "client", "clientId": str(uuid4())}).status_code == 404
+    assert (
+        client.get("/admin/api/state", params={"screen": "client"}).raise_for_status().json()["config"]["clients"] == []
+    )
+
+
+def test_refresh_updates_only_requested_feed_without_starting_apply(
+    admin: tuple[TestClient, ControlPlaneStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, store = admin
+    fetched: list[str] = []
+
+    async def fetch_bodies(_service: ExternalSubscriptionService, urls: set[str]) -> dict[str, str | None]:
+        fetched.extend(urls)
+        return {url: "vless://synthetic@upstream.example:443#Refreshed" for url in urls}
+
+    monkeypatch.setattr(ExternalSubscriptionService, "_fetch_bodies", fetch_bodies)
+    revision = store.snapshot().revision.id
+    assert client.post("/admin/api/apply", json={"provider": FEED_ID}).status_code == 422
+    assert client.post(f"/admin/api/feeds/{uuid4()}/refresh").status_code == 404
+    assert fetched == []
+
+    result = client.post(f"/admin/api/feeds/{FEED_ID}/refresh").raise_for_status().json()
+
+    assert result == {
+        "revision": revision,
+        "applicationStatus": "complete",
+        "application": [{"name": "upstream", "ok": True, "detail": "Источник обновлён"}],
+    }
+    assert fetched == ["https://feed.example/credential"]
+    catalog = client.get("/admin/api/state", params={"screen": "catalog"}).raise_for_status().json()
+    assert catalog["resolved"][FEED_ID][0]["label"] == "Refreshed"
+    assert catalog["application"]["status"] == "not_requested"

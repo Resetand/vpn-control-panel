@@ -6,9 +6,11 @@ from hashlib import sha256
 from pathlib import Path
 
 from pydantic import TypeAdapter
+from pydantic.alias_generators import to_camel
 
 from vpn_control_plane.data.configuration import ENV_TEMPLATE_RE
 from vpn_control_plane.data.legacy import LegacyHistory
+from vpn_control_plane.data.legacy_identity import legacy_entity_id
 from vpn_control_plane.data.models import ExternalSubscriptionRecord
 from vpn_control_plane.external_subscriptions.cache import (
     ResolvedExternalInbound,
@@ -66,7 +68,12 @@ def _literal_sources(value: object) -> dict[str, str]:
     fingerprints = {}
     for raw in value:
         try:
-            source = ExternalSubscriptionRecord.model_validate(raw)
+            if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+                continue
+            fields = {to_camel(key): value for key, value in raw.items()}
+            source = ExternalSubscriptionRecord.model_validate(
+                {**fields, "id": legacy_entity_id("subscription_feed", raw["name"])}
+            )
         except ValueError:
             continue
         if not any(

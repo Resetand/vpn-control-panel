@@ -4,22 +4,31 @@ import { setTimeout } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import { createServer } from 'vite';
 
+const clientId = '8f4037b8-2451-4dbd-83e0-92d6c63e53fe';
+const inboundA = '48646f3f-d5de-4bec-95a2-91406ed373bb';
+const inboundB = 'cee40fd1-6b25-4e89-a883-d8c58baea1df';
+const mainProfileId = 'abba9f05-84c8-44e0-8199-b4c3fa181e43';
+const abroadProfileId = '3ab2c5f4-37d2-480c-9ee7-718c608a8ed8';
+const travelProfileId = '07128489-b0ff-4213-ad10-9c381b8d2dc8';
+const archivedProfileId = 'a2bd9055-4b25-49c3-a3f3-93574a6813f1';
+const feedId = 'ede07733-1919-42e0-ad2c-d065a2f6e6fc';
+
 function effective({ clients, subscriptionTypes }) {
   return Object.fromEntries(clients.map(client => [client.id,
-    Object.fromEntries(Object.entries(subscriptionTypes).map(([typeId, type]) => [typeId, client.subscriptionInbounds?.[typeId] ?? type.inboundTags]))]));
+    Object.fromEntries(Object.entries(subscriptionTypes).map(([profileId, type]) => [profileId, client.subscriptionInbounds?.[profileId] ?? type.inboundIds]))]));
 }
 
-function state({ revision = 1, defaultTags = ['a'], abroad = ['a'], travel = ['b'], announce = 'Текущее объявление', title = 'Профиль', client = {}, application } = {}) {
+function state({ revision = 1, mainInbounds = [inboundA], abroadInbounds = [inboundA], travelInbounds = [inboundB], announce = 'Текущее объявление', title = 'Профиль', client = {}, application } = {}) {
   const result = {
     revision,
     config: {
       nodes: [], externalSubscriptions: [],
-      externalInbounds: [{ tag: 'a', label: 'Узел А' }, { tag: 'b', label: 'Узел Б' }],
-      clients: [{ id: 'device', comment: 'Устройство', ...client }],
+      externalInbounds: [{ id: inboundA, label: 'Узел А' }, { id: inboundB, label: 'Узел Б' }],
+      clients: [{ id: clientId, xuiEmail: 'device', comment: 'Устройство', ...client }],
       subscriptionTypes: {
-        default: { label: 'Основная', inboundTags: defaultTags, profileTitle: title, announce },
-        abroad: { label: 'Abroad', inboundTags: abroad },
-        travel: { label: 'В поездку', inboundTags: travel },
+        [mainProfileId]: { code: 'default', label: 'Основная', inboundIds: mainInbounds, profileTitle: title, announce },
+        [abroadProfileId]: { code: 'abroad', label: 'Abroad', inboundIds: abroadInbounds },
+        [travelProfileId]: { code: 'travel', label: 'В поездку', inboundIds: travelInbounds },
       },
     },
     links: {}, resolved: {}, matches: {},
@@ -29,7 +38,7 @@ function state({ revision = 1, defaultTags = ['a'], abroad = ['a'], travel = ['b
 }
 
 function preview(published, affected = []) {
-  return { ...published, changes: [{ path: 'subscriptionTypes/default/announce', before: 'Было', after: 'Стало' }], affected };
+  return { ...published, changes: [{ path: ['subscriptionTypes', mainProfileId, 'announce'], before: 'Было', after: 'Стало' }], affected };
 }
 
 let dom, vite, react, router, mantine, createRoot, App, SaveDraftDialog, SettingsPage, ClientPage, CatalogPage, AdminContext, root;
@@ -89,8 +98,8 @@ function field(label) {
   return element.control;
 }
 
-function button(label) {
-  const element = [...document.querySelectorAll('button')].find(item => item.textContent.trim() === label);
+function button(label, scope = document) {
+  const element = [...scope.querySelectorAll('button')].find(item => item.textContent.trim() === label);
   assert.ok(element, `Button ${label} not found`);
   return element;
 }
@@ -104,14 +113,14 @@ async function fill(label, value) {
 }
 
 function typeSelect() {
-  return document.querySelector('select[aria-label="Тип подписки"]');
+  return document.querySelector('select[aria-label="Профиль"]');
 }
 
-async function chooseType(typeId) {
+async function chooseType(profileId) {
   const select = typeSelect();
-  assert.ok(select.querySelector(`option[value="${typeId}"]`));
+  assert.ok(select.querySelector(`option[value="${profileId}"]`));
   await react.act(async () => {
-    select.value = typeId;
+    select.value = profileId;
     select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
   });
 }
@@ -167,10 +176,10 @@ test('after a conflict, the draft keeps edits for one type and follows the new d
   await waitFor(() => assert.equal(field('Объявление').value, 'Текущее объявление'));
   await fill('Объявление', 'Моя локальная правка');
   await waitFor(() => assert.equal(submitted?.revision, 1));
-  await chooseType('travel');
+  await chooseType(travelProfileId);
   await fill('Название профиля', 'Моё название поездки');
-  await chooseType('default');
-  published = state({ revision: 2, defaultTags: ['b'], travel: ['a', 'b'], title: 'Чужое новое название' });
+  await chooseType(mainProfileId);
+  published = state({ revision: 2, mainInbounds: [inboundB], travelInbounds: [inboundA, inboundB], title: 'Чужое новое название' });
   conflicting = true;
   await fill('Объявление', 'Вторая локальная правка');
   await waitFor(() => button('Обновить данные'));
@@ -179,16 +188,16 @@ test('after a conflict, the draft keeps edits for one type and follows the new d
   assert.equal(field('Объявление').value, 'Вторая локальная правка');
   assert.equal(field('Название профиля').value, 'Чужое новое название');
   assert.match(document.body.textContent, /Узел Б/);
-  await chooseType('travel');
+  await chooseType(travelProfileId);
   assert.equal(field('Название профиля').value, 'Моё название поездки');
   assert.deepEqual([...document.querySelectorAll('ol[aria-label="В поездку"] li .order-name p')].map(item => item.textContent), ['Узел А', 'Узел Б']);
-  await chooseType('default');
+  await chooseType(mainProfileId);
   await fill('Объявление', 'Правка после конфликта');
   await waitFor(() => assert.deepEqual(submitted.changes, [{
     kind: 'settings', data: {
       subscriptionTypes: {
-        default: { announce: 'Правка после конфликта' },
-        travel: { profileTitle: 'Моё название поездки' },
+        [mainProfileId]: { announce: 'Правка после конфликта' },
+        [travelProfileId]: { profileTitle: 'Моё название поездки' },
       },
     },
   }]));
@@ -233,8 +242,8 @@ function draftScreen(Component, projected, draft = undefined, pathname) {
 }
 
 test('settings show the projected restore and an explicitly edited list rewritten by a cascade', async () => {
-  const restore = state({ defaultTags: ['b'], announce: 'Объявление из восстановления' });
-  const draft = { revision: 1, items: { settings: { fields: { subscriptionTypes: { default: { inboundTags: ['a', 'b'] } } } } } };
+  const restore = state({ mainInbounds: [inboundB], announce: 'Объявление из восстановления' });
+  const draft = { revision: 1, items: { settings: { fields: { subscriptionTypes: { [mainProfileId]: { inboundIds: [inboundA, inboundB] } } } } } };
   await render(draftScreen(SettingsPage, restore, draft));
   assert.equal(field('Объявление').value, 'Объявление из восстановления');
   const ordered = document.querySelector('ol[aria-label="Основная"]');
@@ -244,11 +253,11 @@ test('settings show the projected restore and an explicitly edited list rewritte
 
 test('the complete profile follows the selected subscription type', async () => {
   const published = state();
-  Object.assign(published.config.subscriptionTypes.default, {
+  Object.assign(published.config.subscriptionTypes[mainProfileId], {
     profileWebPageUrl: 'https://vpn.test/main', supportUrl: 'https://vpn.test/support',
     subscriptionUserinfo: 'total=100', happProviderId: 'main-provider', profileUpdateInterval: 15,
   });
-  Object.assign(published.config.subscriptionTypes.travel, {
+  Object.assign(published.config.subscriptionTypes[travelProfileId], {
     profileTitle: 'Поездка', announce: 'Информация для поездки', profileWebPageUrl: 'https://vpn.test/travel',
     supportUrl: 'https://vpn.test/help-travel', subscriptionUserinfo: 'total=200', happProviderId: 'travel-provider', profileUpdateInterval: 30,
   });
@@ -261,7 +270,7 @@ test('the complete profile follows the selected subscription type', async () => 
   });
   await render(react.createElement(App));
   await waitFor(() => assert.equal(field('Интервал обновления профиля').value, '15'));
-  await chooseType('travel');
+  await chooseType(travelProfileId);
   assert.deepEqual(['Название профиля', 'Объявление', 'Страница профиля', 'Ссылка поддержки', 'Заголовок Subscription-Userinfo',
     'ID провайдера Happ', 'Интервал обновления профиля'].map(label => field(label).value), [
     'Поездка', 'Информация для поездки', 'https://vpn.test/travel', 'https://vpn.test/help-travel',
@@ -270,20 +279,20 @@ test('the complete profile follows the selected subscription type', async () => 
   assert.doesNotMatch(document.body.textContent, /Общие настройки подписок/);
   await fill('Страница профиля', 'https://vpn.test/new-travel');
   await fill('Интервал обновления профиля', '40');
-  await chooseType('default');
+  await chooseType(mainProfileId);
   assert.equal(field('Страница профиля').value, 'https://vpn.test/main');
   assert.equal(field('Интервал обновления профиля').value, '15');
   await waitFor(() => assert.deepEqual(submitted, [{ kind: 'settings', data: { subscriptionTypes: {
-    travel: { profileWebPageUrl: 'https://vpn.test/new-travel', profileUpdateInterval: 40 },
+    [travelProfileId]: { profileWebPageUrl: 'https://vpn.test/new-travel', profileUpdateInterval: 40 },
   } } }]));
 });
 
 test('clearing routing also clears its dependent switch in the same edit', async () => {
   const published = state();
   const routing = 'happ://routing/add/example';
-  published.config.subscriptionTypes.default.routing = routing;
-  Object.assign(published.config.subscriptionTypes.travel, { routing, routingEnable: false });
-  published.config.subscriptionTypes.abroad.routingEnable = false;
+  published.config.subscriptionTypes[mainProfileId].routing = routing;
+  Object.assign(published.config.subscriptionTypes[travelProfileId], { routing, routingEnable: false });
+  published.config.subscriptionTypes[abroadProfileId].routingEnable = false;
   let submitted;
   mockApi((path, data) => {
     if (path === '/state') return Response.json(published);
@@ -293,40 +302,40 @@ test('clearing routing also clears its dependent switch in the same edit', async
   });
   await render(react.createElement(App));
   await waitFor(() => assert.equal(field('Включать правила в Happ').checked, true));
-  await chooseType('travel');
+  await chooseType(travelProfileId);
   assert.equal(field('Включать правила в Happ').checked, false);
   await fill('Маршрутизация', '');
   assert.doesNotMatch(document.body.textContent, /Включать правила в Happ/);
-  await waitFor(() => assert.equal(submitted?.[0].data.subscriptionTypes.travel.routingEnable, null));
+  await waitFor(() => assert.equal(submitted?.[0].data.subscriptionTypes[travelProfileId].routingEnable, null));
   await fill('Маршрутизация', routing);
   assert.equal(field('Включать правила в Happ').checked, false);
-  await waitFor(() => assert.deepEqual(submitted[0].data.subscriptionTypes.travel, { routing }));
+  await waitFor(() => assert.deepEqual(submitted[0].data.subscriptionTypes[travelProfileId], { routing }));
   await fill('Маршрутизация', '');
-  await chooseType('abroad');
+  await chooseType(abroadProfileId);
   assert.doesNotMatch(document.body.textContent, /Включать правила в Happ/);
   await fill('ID провайдера Happ', 'abroad-provider');
   await waitFor(() => assert.deepEqual(submitted, [{ kind: 'settings', data: { subscriptionTypes: {
-    travel: { routing: null, routingEnable: null }, abroad: { happProviderId: 'abroad-provider' },
+    [travelProfileId]: { routing: null, routingEnable: null }, [abroadProfileId]: { happProviderId: 'abroad-provider' },
   } } }]));
 });
 
 test('client inputs show comment and ordered connections from the restoration draft', async () => {
-  const restore = state({ client: { comment: 'Восстановленный комментарий', subscriptionInbounds: { default: ['b'], abroad: [] } } });
-  await render(draftScreen(ClientPage, restore, undefined, '/clients/device'), '/clients/device');
-  assert.equal(field('Комментарий').value, 'Восстановленный комментарий');
+  const restore = state({ client: { comment: 'Восстановленный комментарий', subscriptionInbounds: { [mainProfileId]: [inboundB], [abroadProfileId]: [] } } });
+  await render(draftScreen(ClientPage, restore, undefined, `/clients/${clientId}`), `/clients/${clientId}`);
+  assert.equal(field('Название клиента').value, 'Восстановленный комментарий');
   const ordered = document.querySelector('ol[aria-label="Основная"]');
   assert.match(ordered.textContent, /Узел Б/);
   assert.doesNotMatch(ordered.textContent, /Узел А/);
   assert.doesNotMatch(document.body.textContent, /Набор пуст/);
-  await chooseType('abroad');
+  await chooseType(abroadProfileId);
   assert.match(document.body.textContent, /Набор пуст/);
-  assert.equal(field('Комментарий').value, 'Восстановленный комментарий');
+  assert.equal(field('Название клиента').value, 'Восстановленный комментарий');
 });
 
 test('the confirmation distinguishes empty and non-empty affected subscription profiles', async () => {
-  const projected = state({ defaultTags: [], travel: ['a', 'b'] });
+  const projected = state({ mainInbounds: [], travelInbounds: [inboundA, inboundB] });
   await render(react.createElement(SaveDraftDialog, {
-    preview: preview(projected, [{ id: 'device', profiles: ['default', 'travel'] }]),
+    preview: preview(projected, [{ id: clientId, profiles: [mainProfileId, travelProfileId] }]),
     names: {}, busy: false, close() {}, save() {},
   }));
   await waitFor(() => {
@@ -337,80 +346,79 @@ test('the confirmation distinguishes empty and non-empty affected subscription p
 });
 
 test('the selected type controls the list, card link and delivery check', async () => {
-  const published = state({ client: { subscriptionInbounds: { travel: [] } } });
-  published.links.device = { default: 'https://vpn.test/main', abroad: 'https://vpn.test/abroad', travel: 'https://vpn.test/travel' };
+  const published = state({ client: { subscriptionInbounds: { [travelProfileId]: [] } } });
+  published.links[clientId] = { [mainProfileId]: 'https://vpn.test/main', [abroadProfileId]: 'https://vpn.test/abroad', [travelProfileId]: 'https://vpn.test/travel' };
   const checks = [];
   let copied;
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { copied = text; } } });
   mockApi((path, _, params) => {
     if (path === '/state') return Response.json(published);
-    assert.equal(path, '/clients/device/delivery');
-    checks.push(params.get('typeId'));
-    return Response.json({ url: published.links.device.travel, labels: ['Доставленное подключение'], missing: [] });
+    assert.equal(path, `/clients/${clientId}/delivery`);
+    checks.push(params.get('profileId'));
+    return Response.json({ url: published.links[clientId][travelProfileId], labels: ['Доставленное подключение'], missing: [] });
   });
   await render(react.createElement(App), '/clients');
   await waitFor(() => assert.equal(typeSelect()?.selectedOptions[0].textContent, 'Основная'));
   assert.deepEqual([...document.querySelectorAll('thead th')].map(cell => cell.textContent), ['Клиент', 'Подключения', '']);
-  await chooseType('travel');
-  assert.match(document.querySelector('tbody').textContent, /0Свой набор/);
+  await chooseType(travelProfileId);
+  assert.match(document.querySelector('tbody').textContent, /0Настроен для клиента/);
   await clickLabel('Открыть Устройство');
-  assert.equal(typeSelect().value, 'travel');
-  assert.deepEqual([...document.querySelectorAll('.copy-link code')].map(item => item.textContent), [published.links.device.travel]);
+  assert.equal(typeSelect().value, travelProfileId);
+  assert.deepEqual([...document.querySelectorAll('.copy-link code')].map(item => item.textContent), [published.links[clientId][travelProfileId]]);
   await clickLabel('Скопировать ссылку');
-  assert.equal(copied, published.links.device.travel);
+  assert.equal(copied, published.links[clientId][travelProfileId]);
   await react.act(async () => button('Проверить подписку').click());
   await waitFor(() => assert.match(document.body.textContent, /Доставленное подключение/));
-  assert.deepEqual(checks, ['travel']);
-  await chooseType('abroad');
-  assert.deepEqual([...document.querySelectorAll('.copy-link code')].map(item => item.textContent), [published.links.device.abroad]);
+  assert.deepEqual(checks, [travelProfileId]);
+  await chooseType(abroadProfileId);
+  assert.deepEqual([...document.querySelectorAll('.copy-link code')].map(item => item.textContent), [published.links[clientId][abroadProfileId]]);
   assert.doesNotMatch(document.body.textContent, /Доставленное подключение/);
   const back = document.querySelector('.heading-back a');
   await react.act(async () => back.click());
-  assert.equal(typeSelect().value, 'abroad');
+  assert.equal(typeSelect().value, abroadProfileId);
 });
 
 test('a delayed copy and delivery check stay with their original type when switching the card', async () => {
   const published = state();
-  published.links.device = { default: 'https://vpn.test/main', travel: 'https://vpn.test/travel' };
+  published.links[clientId] = { [mainProfileId]: 'https://vpn.test/main', [travelProfileId]: 'https://vpn.test/travel' };
   let completeCopy, completeDelivery;
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: () => new Promise(resolve => { completeCopy = resolve; }) } });
   mockApi((path, _, params) => {
     if (path === '/state') return Response.json(published);
-    assert.equal(path, '/clients/device/delivery');
-    assert.equal(params.get('typeId'), 'travel');
+    assert.equal(path, `/clients/${clientId}/delivery`);
+    assert.equal(params.get('profileId'), travelProfileId);
     return new Promise(resolve => { completeDelivery = resolve; });
   });
-  await render(react.createElement(App), '/clients/device?typeId=travel');
+  await render(react.createElement(App), `/clients/${clientId}?profileId=${travelProfileId}`);
   await waitFor(() => assert.ok(document.querySelector('.copy-link code')));
   await clickLabel('Скопировать ссылку');
   await react.act(async () => button('Проверить подписку').click());
-  await chooseType('default');
-  assert.deepEqual([...document.querySelectorAll('.copy-link code')].map(item => item.textContent), [published.links.device.default]);
+  await chooseType(mainProfileId);
+  assert.deepEqual([...document.querySelectorAll('.copy-link code')].map(item => item.textContent), [published.links[clientId][mainProfileId]]);
   await react.act(async () => {
     completeCopy();
-    completeDelivery(Response.json({ url: published.links.device.travel, labels: ['Запоздалый результат'], missing: [] }));
+    completeDelivery(Response.json({ url: published.links[clientId][travelProfileId], labels: ['Запоздалый результат'], missing: [] }));
   });
   assert.doesNotMatch(document.body.textContent, /Ссылка скопирована|Запоздалый результат/);
 });
 
 function projectDraft(published, changes) {
   const projected = structuredClone(published);
-  for (const { kind, data, key, requestId } of changes) {
+  for (const { kind, data, id } of changes) {
     if (kind === 'settings') {
-      for (const [typeId, fields] of Object.entries(data.subscriptionTypes ?? {})) Object.assign(projected.config.subscriptionTypes[typeId], fields);
+      for (const [profileId, fields] of Object.entries(data.subscriptionTypes ?? {})) Object.assign(projected.config.subscriptionTypes[profileId], fields);
     }
-    if (kind === 'client') {
-      const id = key ?? requestId.replaceAll('-', '');
+    if (kind === 'client' || kind === 'create-client') {
       let client = projected.config.clients.find(item => item.id === id);
-      if (!client) {
-        client = { id };
+      if (kind === 'create-client') {
+        client = { id, xuiEmail: id };
         projected.config.clients.push(client);
       }
       if (data.comment !== undefined) client.comment = data.comment;
       client.subscriptionInbounds ??= {};
-      for (const [typeId, tags] of Object.entries(data.subscriptionInbounds ?? {})) {
-        if (tags === null) delete client.subscriptionInbounds[typeId];
-        else client.subscriptionInbounds[typeId] = tags;
+      for (const [profileId, tags] of Object.entries(data.subscriptionInbounds ?? {})) {
+        if (tags === null) delete client.subscriptionInbounds[profileId];
+        else client.subscriptionInbounds[profileId] = tags;
       }
     }
   }
@@ -421,30 +429,38 @@ function projectDraft(published, changes) {
 test('creating a client keeps the selected type and merges changes before and after adding it to the draft', async () => {
   const published = state();
   let latest;
-  mockApi((path, data) => {
-    if (path === '/state') return Response.json(published);
+  mockApi((path, data, params) => {
+    if (path === '/state') {
+      assert.equal(params.get('clientId'), null);
+      return Response.json(published);
+    }
     assert.equal(path, '/draft/preview');
     latest = data.changes;
     return Response.json(projectDraft(published, latest));
   });
-  await render(react.createElement(App), '/clients?typeId=travel');
+  function CurrentPath() {
+    return react.createElement('output', { hidden: true, id: 'current-path' }, router.useLocation().pathname);
+  }
+  await render(react.createElement(react.Fragment, {}, react.createElement(App), react.createElement(CurrentPath)), `/clients?profileId=${travelProfileId}`);
   const add = await waitFor(() => {
     const link = document.querySelector('a[href^="/clients/actions/new"]');
     assert.ok(link);
     return link;
   });
   await react.act(async () => add.click());
-  assert.equal(typeSelect().value, 'travel');
-  await chooseMode('В поездку', 'Свой набор');
+  assert.equal(typeSelect().value, travelProfileId);
+  await chooseMode('В поездку', 'Настроить для клиента');
   await react.act(async () => button('Добавить клиента в черновик').click());
-  assert.equal(typeSelect().value, 'travel');
-  await chooseType('abroad');
-  await chooseMode('Abroad', 'Свой набор');
+  assert.equal(typeSelect().value, travelProfileId);
+  await chooseType(abroadProfileId);
+  await chooseMode('Abroad', 'Настроить для клиента');
+  const idInCard = document.getElementById('current-path').textContent.split('/').at(-1);
   await waitFor(() => {
     assert.equal(latest?.length, 1);
-    assert.ok(latest[0].requestId);
-    assert.equal(latest[0].key, undefined);
-    assert.deepEqual(latest[0].data, { subscriptionInbounds: { travel: ['b'], abroad: ['a'] } });
+    assert.equal(latest[0].kind, 'create-client');
+    assert.match(idInCard, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(latest[0].id, idInCard);
+    assert.deepEqual(latest[0].data, { subscriptionInbounds: { [travelProfileId]: [inboundB], [abroadProfileId]: [inboundA] } });
   });
 });
 
@@ -464,8 +480,8 @@ test('navigation requests only the selected state and ignores a late response fr
     return Response.json(initial);
   });
 
-  await render(react.createElement(App), '/clients/device?typeId=travel');
-  await waitFor(() => assert.equal(typeSelect()?.value, 'travel'));
+  await render(react.createElement(App), `/clients/${clientId}?profileId=${travelProfileId}`);
+  await waitFor(() => assert.equal(typeSelect()?.value, travelProfileId));
   await react.act(async () => document.querySelector('nav a[href="/clients"]').click());
   await waitFor(() => assert.ok(delayed));
   await react.act(async () => document.querySelector('nav a[href="/subscription"]').click());
@@ -473,14 +489,14 @@ test('navigation requests only the selected state and ignores a late response fr
   assert.equal(delayedSignal.aborted, true);
   await react.act(async () => delayed(Response.json(state({ revision: 2, announce: 'Запоздалый ответ' }))));
 
-  assert.deepEqual(scopes, [['client', 'device'], ['clients', null], ['subscription', null]]);
+  assert.deepEqual(scopes, [['client', clientId], ['clients', null], ['subscription', null]]);
   assert.equal(field('Объявление').value, 'Текущее объявление');
   assert.match(document.body.textContent, /Версия 4/);
 });
 
 test('one save includes changes across screens and keeps empty, inherited and untouched assignments distinct', async () => {
-  let published = state({ client: { subscriptionInbounds: { abroad: ['a'] } } });
-  published.links.device = { default: 'main', abroad: 'abroad', travel: 'travel' };
+  let published = state({ client: { subscriptionInbounds: { [abroadProfileId]: [inboundA] } } });
+  published.links[clientId] = { [mainProfileId]: 'main', [abroadProfileId]: abroadProfileId, [travelProfileId]: travelProfileId };
   let submitted;
   mockApi((path, data) => {
     if (path === '/state') return Response.json(published);
@@ -490,23 +506,23 @@ test('one save includes changes across screens and keeps empty, inherited and un
     published = { ...projectDraft(published, data.changes), revision: 2 };
     return Response.json({ revision: 2, application: [], applicationStatus: 'complete' });
   });
-  await render(react.createElement(App), '/clients/device?typeId=travel');
-  await waitFor(() => assert.equal(typeSelect()?.value, 'travel'));
-  await chooseMode('В поездку', 'Свой набор');
+  await render(react.createElement(App), `/clients/${clientId}?profileId=${travelProfileId}`);
+  await waitFor(() => assert.equal(typeSelect()?.value, travelProfileId));
+  await chooseMode('В поездку', 'Настроить для клиента');
   await clickLabel('Убрать Узел Б');
   assert.match(document.body.textContent, /Набор пуст/);
-  await chooseType('abroad');
-  await chooseMode('Abroad', 'Общий набор');
-  await fill('Комментарий', 'Новый комментарий');
-  await chooseType('travel');
+  await chooseType(abroadProfileId);
+  await chooseMode('Abroad', 'Как в профиле');
+  await fill('Название клиента', 'Новый комментарий');
+  await chooseType(travelProfileId);
   assert.match(document.body.textContent, /Набор пуст/);
   await react.act(async () => document.querySelector('nav a[href="/subscription"]').click());
-  await chooseType('travel');
+  await chooseType(travelProfileId);
   await fill('Название профиля', 'Поездка');
-  await chooseType('default');
+  await chooseType(mainProfileId);
   await fill('Название профиля', 'Повседневный');
   await fill('Объявление', 'Объявление для основной');
-  await chooseType('travel');
+  await chooseType(travelProfileId);
   assert.equal(field('Название профиля').value, 'Поездка');
   assert.equal(field('Объявление').value, '');
   await waitFor(() => assert.equal(button('Сохранить изменения').disabled, false));
@@ -514,9 +530,9 @@ test('one save includes changes across screens and keeps empty, inherited and un
   const confirm = await waitFor(() => button('Подтвердить сохранение'));
   await react.act(async () => confirm.click());
   assert.deepEqual(submitted, { revision: 1, changes: [
-    { kind: 'client', key: 'device', data: { comment: 'Новый комментарий', subscriptionInbounds: { travel: [], abroad: null } } },
+    { kind: 'client', id: clientId, data: { comment: 'Новый комментарий', subscriptionInbounds: { [travelProfileId]: [], [abroadProfileId]: null } } },
     { kind: 'settings', data: { subscriptionTypes: {
-      travel: { profileTitle: 'Поездка' }, default: { profileTitle: 'Повседневный', announce: 'Объявление для основной' },
+      [travelProfileId]: { profileTitle: 'Поездка' }, [mainProfileId]: { profileTitle: 'Повседневный', announce: 'Объявление для основной' },
     } } },
   ] });
 });
@@ -566,14 +582,14 @@ test('history loads the older page with the same record filter', async () => {
   mockApi((path, _, params) => {
     if (path === '/state') return Response.json(state({ revision: 6 }));
     assert.equal(path, '/history');
-    assert.equal(params.get('clientId'), 'device');
+    assert.equal(params.get('clientId'), clientId);
     assert.equal(params.get('limit'), '30');
     const before = params.get('before');
     if (before === null) return Response.json({ items: [item(6), item(5)], nextBefore: 5 });
     assert.equal(before, '5');
     return Response.json({ items: [item(4)], nextBefore: null });
   });
-  await render(react.createElement(App), '/history?clientId=device');
+  await render(react.createElement(App), `/history?clientId=${clientId}`);
   await waitFor(() => assert.match(document.body.textContent, /Изменение 5/));
   await react.act(async () => button('Загрузить ещё версии').click());
   await waitFor(() => assert.match(document.body.textContent, /Изменение 4/));
@@ -587,8 +603,8 @@ test('history renders a retired type by its snapshot label and distinguishes inh
     if (path === '/history') return Response.json({ items: [{ revision: 2, actor: 'Владелец', description: 'Изменение', createdAt: '2026-11-28T00:00:00Z' }], nextBefore: null });
     assert.equal(path, '/history/2');
     return Response.json({
-      changes: [{ path: 'clients/device/subscriptionInbounds/archive', before: '—', after: '[]' }],
-      typeLabels: { archive: 'Архивная подписка' },
+      changes: [{ path: ['clients', clientId, 'subscriptionInbounds', archivedProfileId], before: null, after: [] }],
+      typeLabels: { [archivedProfileId]: 'Архивная подписка' },
     });
   });
   await render(react.createElement(App), '/history');
@@ -596,7 +612,7 @@ test('history renders a retired type by its snapshot label and distinguishes inh
   await clickLabel('Изменения версии 2');
   await waitFor(() => {
     const cells = [...document.querySelectorAll('.diff-table tbody td')].map(cell => cell.textContent);
-    assert.deepEqual(cells, ['Клиенты / device / Подключения в подписке / Архивная подписка', 'Общий набор', 'Пустой набор']);
+    assert.deepEqual(cells, ['Клиенты / Устройство / Подключения в подписке / Архивная подписка', 'Как в профиле', 'Пустой набор']);
   });
 });
 
@@ -607,7 +623,7 @@ test('the catalog groups a connection by the configured types that use it', asyn
   const expanded = document.querySelector('.catalog-expanded');
   assert.match(expanded.textContent, /В поездку/);
   assert.doesNotMatch(expanded.textContent, /Основная|Abroad/);
-  assert.equal(expanded.querySelector('a').getAttribute('href'), '/clients/device?typeId=travel');
+  assert.equal(expanded.querySelector('a').getAttribute('href'), `/clients/${clientId}?profileId=${travelProfileId}`);
 });
 
 test('static connections describe the catalog name and preserve source labels', async () => {
@@ -620,8 +636,8 @@ test('static connections describe the catalog name and preserve source labels', 
 
 test('provider connections distinguish the feed label from the published name', async () => {
   const view = state();
-  view.config.externalInbounds[0].uri = '@demo:upstream';
-  view.config.externalSubscriptions = [{ name: 'demo', updateInterval: 60 }];
+  Object.assign(view.config.externalInbounds[0], { feedId, selectorKind: 'slug', selector: 'upstream' });
+  view.config.externalSubscriptions = [{ id: feedId, name: 'demo', updateInterval: 60 }];
   await render(draftScreen(CatalogPage, view), '/catalog');
   await react.act(async () => button('Изменить').click());
   assert.equal(field('Название в подписке').value, 'Узел А');
@@ -631,9 +647,9 @@ test('provider connections distinguish the feed label from the published name', 
 test('removing one of two connections leaves the last remove button accessible', async () => {
   const { SortableConnections } = await vite.ssrLoadModule('/src/SortableConnections.tsx');
   function EditableList() {
-    const [tags, setTags] = react.useState(['one', 'two']);
+    const [ids, setIds] = react.useState([inboundA, inboundB]);
     return react.createElement(SortableConnections, {
-      title: 'Основная', editable: true, items: tags.map(tag => ({ tag, name: tag })), onChange: setTags,
+      title: 'Основная', editable: true, items: ids.map(id => ({ id, name: id === inboundA ? 'one' : 'two' })), onChange: setIds,
     });
   }
   await render(react.createElement(EditableList));
@@ -647,10 +663,169 @@ test('removing one of two connections leaves the last remove button accessible',
 });
 
 test('a configured type named constructor still uses its own global list', async () => {
-  const projected = state({ client: { subscriptionInbounds: { abroad: [] } } });
-  projected.config.subscriptionTypes.constructor = { label: 'Лаборатория', inboundTags: ['a'] };
-  projected.effective.device.constructor = ['a'];
-  await render(draftScreen(ClientPage, projected, undefined, '/clients/device'), '/clients/device?typeId=constructor');
-  assert.equal(document.querySelector('input[aria-label="Режим: Лаборатория"]').value, 'Общий набор');
+  const projected = state({ client: { subscriptionInbounds: { [abroadProfileId]: [] } } });
+  projected.config.subscriptionTypes[archivedProfileId] = { code: 'constructor', label: 'Лаборатория', inboundIds: [inboundA] };
+  projected.effective[clientId][archivedProfileId] = [inboundA];
+  await render(draftScreen(ClientPage, projected, undefined, `/clients/${clientId}`), `/clients/${clientId}?profileId=${archivedProfileId}`);
+  assert.equal(document.querySelector('input[aria-label="Режим: Лаборатория"]').value, 'Как в профиле');
   assert.ok(document.querySelector('ol[aria-label="Лаборатория"]'));
 });
+
+
+test('a filtered history keeps its scope when expanding changes', async () => {
+  const requested = [];
+  mockApi((path, _, params) => {
+    requested.push([path, params.get('inboundId')]);
+    if (path === '/state') return Response.json(state({ revision: 3 }));
+    if (path === '/history') return Response.json({
+      items: [{ revision: 2, actor: 'Владелец', description: 'Настройки подключения', createdAt: '2026-11-28T00:00:00Z' }],
+      nextBefore: null,
+    });
+    assert.equal(path, '/history/2');
+    return Response.json({ changes: [{ path: ['externalInbounds', inboundA, 'outage'], before: null, after: true }] });
+  });
+  await render(react.createElement(App), `/history?inboundId=${inboundA}`);
+  await waitFor(() => assert.ok(document.querySelector('[aria-label="Изменения версии 2"]')));
+  await clickLabel('Изменения версии 2');
+  await waitFor(() => assert.match(document.querySelector('.diff-table').textContent, /Объявлен недоступным.*Да/));
+  assert.deepEqual(requested, [['/state', inboundA], ['/history', inboundA], ['/history/2', inboundA]]);
+  assert.doesNotMatch(document.body.textContent, /Восстановить всю конфигурацию/);
+});
+
+test('an unsuccessful feed refresh can retry the same UUID without applying a revision', async () => {
+  const published = state({ revision: 6, application: { status: 'not_requested', results: [] } });
+  published.config.externalSubscriptions = [{ id: feedId, name: 'Переименованный источник', updateInterval: 60 }];
+  let refreshes = 0;
+  mockApi((path, body) => {
+    if (path === '/state') return Response.json(published);
+    assert.equal(path, `/feeds/${feedId}/refresh`);
+    assert.deepEqual(body, {});
+    refreshes += 1;
+    const ok = refreshes === 2;
+    return Response.json({
+      revision: 6,
+      applicationStatus: ok ? 'complete' : 'partial',
+      application: [{ name: 'Переименованный источник', ok, detail: '' }],
+    });
+  });
+  await render(react.createElement(App), '/catalog?tab=providers');
+  const update = await waitFor(() => button('Обновить источник'));
+  await react.act(async () => update.click());
+  const retry = await waitFor(() => button('Повторить обновление источника'));
+  await react.act(async () => retry.click());
+  await waitFor(() => assert.match(document.body.textContent, /Источник обновлён/));
+  assert.equal(refreshes, 2);
+  assert.doesNotMatch(document.body.textContent, /Версия 6 применена/);
+});
+
+test('a node connection check precedes allocation of its permanent draft UUID', async () => {
+  const published = state();
+  let changes;
+  let probe;
+  mockApi((path, body) => {
+    if (path === '/state') return Response.json(published);
+    if (path === '/discover/node') {
+      probe = body;
+      return Response.json({ inbounds: [{ id: 1, remark: 'Main', protocol: 'vless' }] });
+    }
+    assert.equal(path, '/draft/preview');
+    changes = body.changes;
+    const projected = structuredClone(published);
+    projected.config.nodes = changes.map(({ id, data: { host, port, label } }) => ({ id, host, port, label, inbounds: [] }));
+    return Response.json(preview(projected));
+  });
+  await render(react.createElement(App), '/catalog?tab=nodes');
+  const add = await waitFor(() => button('Добавить узел'));
+  await react.act(async () => add.click());
+  await fill('Хост', 'example.test');
+  await fill('Токен API 3x-ui', 'test-token');
+  await react.act(async () => button('Проверить доступ к панели').click());
+  await waitFor(() => assert.match(document.body.textContent, /Панель доступна/));
+  assert.deepEqual(probe, { data: { host: 'example.test', port: 443, apiToken: 'test-token' } });
+  await react.act(async () => button('Добавить в черновик').click());
+  await waitFor(() => assert.equal(changes?.[0].kind, 'create-node'));
+  const id = changes[0].id;
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const activeTab = document.querySelector('[role="tab"][aria-selected="true"]');
+  const panel = document.getElementById(activeTab.getAttribute('aria-controls'));
+  await react.act(async () => button('Изменить', panel).click());
+  await fill('Название', 'Узел из черновика');
+  await waitFor(() => assert.equal(changes[0].data.label, 'Узел из черновика'));
+  assert.deepEqual(changes, [{
+    kind: 'create-node', id, data: { host: 'example.test', port: 443, apiToken: 'test-token', label: 'Узел из черновика' },
+  }]);
+});
+
+async function chooseOption(label, value) {
+  await react.act(async () => field(label).click());
+  const option = await waitFor(() => {
+    const item = [...document.querySelectorAll('[role="option"]')].find(element => element.textContent === value);
+    assert.ok(item, `Option ${value} not found`);
+    return item;
+  });
+  await react.act(async () => option.click());
+}
+
+for (const [initialSource, replacement] of [['static', 'feed'], ['feed', 'static']]) {
+  test(`a staged inbound can switch from ${initialSource} to ${replacement} without retaining the previous source`, async () => {
+    const published = state();
+    published.config.externalSubscriptions = [{ id: feedId, name: 'Источник для поездок', updateInterval: 60 }];
+    published.resolved[feedId] = [{ label: 'Европа', slug: 'europe' }];
+    const uri = 'vless://example.test';
+    const sources = {
+      static: {
+        name: 'Статическая ссылка',
+        field: 'Название в каталоге',
+        patch: { uri },
+        edit: () => fill('Ссылка подключения', uri),
+      },
+      feed: {
+        name: 'Внешний источник',
+        field: 'Название в подписке',
+        patch: { feedId, selectorKind: 'slug', selector: 'europe' },
+        edit: async () => {
+          await chooseOption('Внешний источник', 'Источник для поездок');
+          await chooseOption('Запись источника', 'Европа · europe');
+        },
+      },
+    };
+    let latest, finishFeedPreview;
+    mockApi((path, data) => {
+      if (path === '/state') return Response.json(published);
+      assert.equal(path, '/draft/preview');
+      [latest] = data.changes;
+      const projected = structuredClone(published);
+      const { uri: _, nodeId: __, ...publicFields } = latest.data;
+      projected.config.externalInbounds.push({ id: latest.id, ...publicFields });
+      if (replacement === 'feed' && latest.data.feedId) {
+        return new Promise(resolve => { finishFeedPreview = () => resolve(Response.json(preview(projected))); });
+      }
+      return Response.json(preview(projected));
+    });
+    await render(react.createElement(App), '/catalog');
+    const add = await waitFor(() => button('Добавить подключение'));
+    await react.act(async () => add.click());
+    await chooseOption('Источник подключения', sources[initialSource].name);
+    await fill(sources[initialSource].field, 'Тестовое подключение');
+    await sources[initialSource].edit();
+    await react.act(async () => button('Добавить в черновик').click());
+    await waitFor(() => assert.deepEqual(latest?.data, {
+      label: 'Тестовое подключение', nodeId: null, ...sources[initialSource].patch,
+    }));
+    const id = latest.id;
+    const row = [...document.querySelectorAll('.catalog-row')].find(element => element.textContent.includes('Тестовое подключение'));
+    await react.act(async () => button('Изменить', row).click());
+    await chooseOption('Источник подключения', sources[replacement].name);
+    await sources[replacement].edit();
+    await waitFor(() => assert.deepEqual(latest, {
+      kind: 'create-inbound', id, data: {
+        label: 'Тестовое подключение', nodeId: null, ...sources[replacement].patch,
+      },
+    }));
+    if (finishFeedPreview) {
+      await chooseOption('Источник подключения', sources.static.name);
+      assert.equal(field('Ссылка подключения').required, true);
+      await react.act(async () => finishFeedPreview());
+    }
+  });
+}

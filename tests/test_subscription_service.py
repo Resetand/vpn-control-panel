@@ -11,12 +11,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from storage import seed_store
+from storage import node_id, seed_store
 from vpn_control_plane.app import create_app
 from vpn_control_plane.config import Settings, build_public_subscription_base_url, normalize_subscription_route
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 from vpn_control_plane.http.routes import create_router
-from vpn_control_plane.provisioning import client_email
 from vpn_control_plane.subscription import (
     SubscriptionService,
     UnknownSubscriptionClientError,
@@ -154,8 +153,8 @@ def service_with_fakes(
     traffic_by_key: Mapping[tuple[int, str], JsonObject | Exception] | None = None,
 ) -> SubscriptionService:
     def factory(node: NodeRecord) -> FakeXuiClient:
-        node_links = {email: val for (nid, email), val in links_by_key.items() if nid == node.id}
-        node_traffic = {email: val for (nid, email), val in (traffic_by_key or {}).items() if nid == node.id}
+        node_links = {email: val for (nid, email), val in links_by_key.items() if node_id(nid) == node.id}
+        node_traffic = {email: val for (nid, email), val in (traffic_by_key or {}).items() if node_id(nid) == node.id}
         return FakeXuiClient(node, node_links, node_traffic)
 
     return SubscriptionService(
@@ -174,7 +173,7 @@ NODE_1_LINK_ONE = "vless://uuid-one@node-1.example.test:443?type=tcp&security=re
 NODE_1_LINK_TWO = "trojan://pwd-two@node-1.example.test:443?type=tcp#Two"
 NODE_2_LINK = "trojan://pwd-two@node-2.example.test:443?type=tcp#Two"
 
-DEFAULT_EMAIL = client_email("123")
+DEFAULT_EMAIL = "123"
 
 DEFAULT_NODE_LINKS: dict[tuple[int, str], list[str]] = {
     (1, DEFAULT_EMAIL): [NODE_1_LINK_ONE, NODE_1_LINK_TWO],
@@ -429,7 +428,7 @@ async def test_partial_node_failure_keeps_available_links(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_node_fetches_start_concurrently_and_time_out_without_delaying_external_links(tmp_path: Path) -> None:
-    started: set[int] = set()
+    started: set[str] = set()
     both_started = asyncio.Event()
     clients: list[HangingPanelClient] = []
 
@@ -511,7 +510,7 @@ async def test_client_factory_and_close_failures_do_not_break_partial_subscripti
             await asyncio.Event().wait()
 
     def factory(node: NodeRecord) -> FakeXuiClient:
-        if node.id == 2:
+        if node.id == node_id(2):
             raise RuntimeError("cannot create client")
         client = BrokenCloseClient(node, {DEFAULT_EMAIL: [NODE_1_LINK_ONE]})
         clients.append(client)
@@ -534,7 +533,7 @@ async def test_client_factory_and_close_failures_do_not_break_partial_subscripti
     subscription = await asyncio.wait_for(service.build("123"), timeout=2)
 
     assert subscription.links == [NODE_1_LINK_ONE, "vless://external#External"]
-    assert subscription.node_errors == ("node 2: cannot create client",)
+    assert subscription.node_errors == (f"node {node_id(2)}: cannot create client",)
     assert len(clients) == 1
 
 
@@ -821,7 +820,7 @@ async def test_abroad_subscription_drops_happ_routing_and_marks_title(tmp_path: 
     )
 
     regular = await service.build("123")
-    abroad = await service.build("123", type_id="abroad")
+    abroad = await service.build("123", profile_code="abroad")
     response = render_subscription_response(abroad)
 
     assert abroad.links == regular.links
@@ -845,7 +844,7 @@ async def test_abroad_subscription_serves_abroad_inbound_tags(tmp_path: Path) ->
     service = service_with_fakes(store, DEFAULT_NODE_LINKS)
 
     regular = await service.build("123")
-    abroad = await service.build("123", type_id="abroad")
+    abroad = await service.build("123", profile_code="abroad")
 
     assert regular.links == [NODE_1_LINK_ONE, NODE_1_LINK_TWO]
     assert abroad.links == [NODE_1_LINK_TWO]
@@ -855,7 +854,7 @@ async def test_abroad_subscription_serves_abroad_inbound_tags(tmp_path: Path) ->
 async def test_abroad_subscription_title_without_configured_title(tmp_path: Path) -> None:
     service = service_with_fakes(prepare_store(tmp_path), DEFAULT_NODE_LINKS)
 
-    response = render_subscription_response(await service.build("123", type_id="abroad"))
+    response = render_subscription_response(await service.build("123", profile_code="abroad"))
 
     assert response.headers["profile-title"] == "base64:" + base64.b64encode(b"Abroad").decode()
 
@@ -867,7 +866,7 @@ async def test_abroad_subscription_title_extends_base64_encoded_title(tmp_path: 
         prepare_store(tmp_path, subscription={"profileTitle": encoded_title}), DEFAULT_NODE_LINKS
     )
 
-    response = render_subscription_response(await service.build("123", type_id="abroad"))
+    response = render_subscription_response(await service.build("123", profile_code="abroad"))
 
     assert response.headers["profile-title"] == "base64:" + base64.b64encode("Семья (Abroad)".encode()).decode()
 
@@ -1322,8 +1321,8 @@ async def test_profile_headers_keep_literal_base64_prefix_and_encoded_text(tmp_p
     announce = "base64:" + base64.b64encode("Текст".encode()).decode()
     store = prepare_store(tmp_path, subscription={"profileTitle": title, "announce": announce})
     service = service_with_fakes(store, DEFAULT_NODE_LINKS)
-    for type_id, expected in (("default", title), ("abroad", f"{title} (Abroad)")):
-        profile = render_subscription_response(await service.build("123", type_id=type_id))
+    for profile_code, expected in (("default", title), ("abroad", f"{title} (Abroad)")):
+        profile = render_subscription_response(await service.build("123", profile_code=profile_code))
         title_header = profile.headers["profile-title"].removeprefix("base64:")
         assert title_header == base64.b64encode(expected.encode()).decode()
         assert profile.headers["announce"] == announce

@@ -14,7 +14,6 @@ from vpn_control_plane.data import (
     build_inbound_catalog,
 )
 from vpn_control_plane.provisioning import (
-    client_email,
     client_node_targets,
     client_panel_fields,
     node_connection,
@@ -31,7 +30,7 @@ class ClientSyncReport:
     updated: int = 0
     attached: int = 0
     node_errors: list[str] = field(default_factory=list)
-    node_results: dict[int, bool] = field(default_factory=dict)
+    node_results: dict[str, bool] = field(default_factory=dict)
 
     @property
     def summary(self) -> str:
@@ -98,7 +97,7 @@ class ClientSyncService:
                     raise ValueError("configuration was superseded before panel synchronization")
             return await self._apply(plans, previous)
 
-    async def _apply(self, plans: dict[int, _NodePlan], previous: ControlPlaneState | None) -> ClientSyncReport:
+    async def _apply(self, plans: dict[str, _NodePlan], previous: ControlPlaneState | None) -> ClientSyncReport:
         report = ClientSyncReport()
         old_plans = self._build_node_plans(previous) if previous is not None else {}
         for node_id, plan in plans.items():
@@ -109,9 +108,9 @@ class ClientSyncService:
                 report.node_results[node_id] = len(report.node_errors) == errors
         return report
 
-    def _build_node_plans(self, state: ControlPlaneState) -> dict[int, _NodePlan]:
+    def _build_node_plans(self, state: ControlPlaneState) -> dict[str, _NodePlan]:
         catalog = build_inbound_catalog(state)
-        plans: dict[int, _NodePlan] = {}
+        plans: dict[str, _NodePlan] = {}
         for client in state.clients:
             for node, inbound_ids in client_node_targets(state, client, catalog):
                 plan = plans.setdefault(node.id, _NodePlan(node=node, targets=[]))
@@ -135,7 +134,7 @@ class ClientSyncService:
                         record,
                         target_ids,
                         inbounds_by_id,
-                        existing.get(client_email(record.id)),
+                        existing.get(record.xui_email),
                         default_vless_flow=self._default_vless_flow,
                         dry_run=self._dry_run,
                     )

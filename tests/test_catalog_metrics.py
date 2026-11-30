@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from storage import seed_store
+from storage import inbound_id, seed_store
 from vpn_control_plane.catalog_metrics import render_inbound_info
 from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ControlPlaneStore
@@ -34,10 +34,12 @@ def test_renders_one_info_series_per_inbound_with_its_declared_facts(tmp_path: P
     text = render_inbound_info(seed_store(tmp_path / "control-plane.db", STATE).load_inbounds())
 
     assert text.splitlines()[2:] == [
-        'vpn_inbound_info{tag="eu",name="🇳🇱 \\"Quoted\\"",node="eu.example.test",provider="",'
+        f'vpn_inbound_info{{inbound_id="{inbound_id("eu")}",name="🇳🇱 \\"Quoted\\"",node="eu.example.test",provider="",'
         'critical="true",outage="false"} 1',
-        'vpn_inbound_info{tag="blanc-de",name="🇩🇪 Германия",node="",provider="blanc",critical="false",outage="true"} 1',
-        'vpn_inbound_info{tag="raw",name="Raw",node="",provider="",critical="false",outage="false"} 1',
+        f'vpn_inbound_info{{inbound_id="{inbound_id("blanc-de")}",name="🇩🇪 Германия",node="",provider="blanc",'
+        'critical="false",outage="true"} 1',
+        f'vpn_inbound_info{{inbound_id="{inbound_id("raw")}",name="Raw",node="",provider="",'
+        'critical="false",outage="false"} 1',
     ]
     assert "# TYPE vpn_inbound_info gauge" in text
 
@@ -58,6 +60,6 @@ def test_catalog_route_serves_metrics_without_secrets(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
-    assert 'tag="blanc-de"' in response.text
+    assert f'inbound_id="{inbound_id("blanc-de")}"' in response.text
     assert "token" not in response.text
     assert "provider.example.test" not in response.text

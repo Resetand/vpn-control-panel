@@ -23,14 +23,13 @@ from vpn_control_plane.data import (
     NodeRecord,
     SubscriptionMetadata,
     build_inbound_catalog,
-    effective_inbound_tags,
+    effective_inbound_ids,
     subscription_metadata,
 )
 from vpn_control_plane.data.models import SubscriptionConfiguration
 from vpn_control_plane.data.subscription_types import ABROAD_SUBSCRIPTION_TYPE, DEFAULT_SUBSCRIPTION_TYPE
 from vpn_control_plane.data.tokens import public_subscription_token as build_public_subscription_token
 from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, resolve_reference
-from vpn_control_plane.provisioning import client_email
 from vpn_control_plane.xui import XuiNodeClient
 
 
@@ -54,8 +53,8 @@ class BuiltSubscription:
     public_url: str
     subscription_userinfo: str | None = None
     node_errors: tuple[str, ...] = field(default_factory=tuple)
-    delivered_tags: tuple[str, ...] = ()
-    failed_node_ids: tuple[int, ...] = ()
+    delivered_inbound_ids: tuple[str, ...] = ()
+    failed_node_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -82,7 +81,7 @@ class SubscriptionTraffic:
 
 @dataclass(frozen=True)
 class _NodeSubscriptionData:
-    links_by_tag: dict[str, str] = field(default_factory=dict)
+    links_by_inbound_id: dict[str, str] = field(default_factory=dict)
     traffic: object = None
     error: str | None = None
 
@@ -114,50 +113,53 @@ class SubscriptionService:
     def public_token_for_client(self, client: ClientRecord) -> str:
         return build_public_subscription_token(client.effective_sub_id, self._token_salt)
 
-    def public_url_for_client(self, client: ClientRecord, type_id: str = DEFAULT_SUBSCRIPTION_TYPE) -> str:
+    def public_url_for_client(self, client: ClientRecord, profile_code: str = DEFAULT_SUBSCRIPTION_TYPE) -> str:
         token = self.public_token_for_client(client)
-        # Preserve both published URL formats. A query parameter keeps new type IDs out of the
+        # Preserve both published URL formats. A query parameter keeps profile codes out of the
         # namespace already used by configured legacy route prefixes and existing client IDs.
-        if type_id == ABROAD_SUBSCRIPTION_TYPE:
+        if profile_code == ABROAD_SUBSCRIPTION_TYPE:
             return build_public_subscription_url(f"{self._public_base_url}/{ABROAD_SUBSCRIPTION_TYPE}", token)
         url = build_public_subscription_url(self._public_base_url, token)
-        return url if type_id == DEFAULT_SUBSCRIPTION_TYPE else f"{url}?{urlencode({'typeId': type_id})}"
+        return url if profile_code == DEFAULT_SUBSCRIPTION_TYPE else f"{url}?{urlencode({'typeId': profile_code})}"
 
     def is_public_token_for_client(self, token: str, client: ClientRecord) -> bool:
         return secrets.compare_digest(token.strip().strip("/"), self.public_token_for_client(client))
 
-    async def build(self, requested_sub_id: str, *, type_id: str = DEFAULT_SUBSCRIPTION_TYPE) -> BuiltSubscription:
-        selection = await asyncio.to_thread(self._store.subscription, requested_sub_id, type_id)
+    async def build(self, requested_sub_id: str, *, profile_code: str = DEFAULT_SUBSCRIPTION_TYPE) -> BuiltSubscription:
+        selection = await asyncio.to_thread(self._store.subscription, requested_sub_id, profile_code)
         if selection is None:
             raise UnknownSubscriptionClientError("unknown subscription client")
         state, client = selection
-        return await self.build_for_client(state, client, type_id=type_id)
+        profile_id = state.subscription_id(profile_code)
+        if profile_id is None:
+            raise UnknownSubscriptionTypeError("unknown subscription type")
+        return await self.build_for_client(state, client, profile_id=profile_id)
 
     async def build_for_client(
-        self, state: SubscriptionConfiguration, client: ClientRecord, *, type_id: str = DEFAULT_SUBSCRIPTION_TYPE
+        self, state: SubscriptionConfiguration, client: ClientRecord, *, profile_id: str
     ) -> BuiltSubscription:
-        if type_id not in state.subscription_types:
+        if profile_id not in state.subscription_types:
             raise UnknownSubscriptionTypeError("unknown subscription type")
         catalog = build_inbound_catalog(state)
         resolved_inbounds = await asyncio.to_thread(self._resolved_inbounds_store.load, state.external_subscriptions)
-        requested_tags = effective_inbound_tags(state, client, type_id)
-        requested_nodes: dict[int, tuple[NodeRecord, list[NodeInboundRecord]]] = {}
-        for tag in requested_tags:
-            catalog_inbound = catalog[tag]
+        requested_ids = effective_inbound_ids(state, client, profile_id)
+        requested_nodes: dict[str, tuple[NodeRecord, list[NodeInboundRecord]]] = {}
+        for inbound_id in requested_ids:
+            catalog_inbound = catalog[inbound_id]
             if isinstance(catalog_inbound, NodeCatalogInbound):
                 _, inbounds = requested_nodes.setdefault(catalog_inbound.node.id, (catalog_inbound.node, []))
                 inbounds.append(catalog_inbound.inbound)
 
-        node_clients: dict[int, XuiNodeClient] = {}
-        node_data: dict[int, _NodeSubscriptionData] = {}
+        node_clients: dict[str, XuiNodeClient] = {}
+        node_data: dict[str, _NodeSubscriptionData] = {}
         node_errors: list[str] = []
         links: list[str] = []
-        delivered_tags: list[str] = []
+        delivered_inbound_ids: list[str] = []
         traffic = SubscriptionTraffic()
-        email = client_email(client.id)
+        email = client.xui_email
 
         try:
-            fetch_node_ids: list[int] = []
+            fetch_node_ids: list[str] = []
             fetch_tasks: list[asyncio.Task[_NodeSubscriptionData]] = []
             for node_id, (node, inbounds) in requested_nodes.items():
                 try:
@@ -176,15 +178,13 @@ class SubscriptionService:
                 elif data.traffic is not None:
                     traffic.add(data.traffic)
 
-            for tag in requested_tags:
-                catalog_inbound = catalog[tag]
+            for inbound_id in requested_ids:
+                catalog_inbound = catalog[inbound_id]
                 if isinstance(catalog_inbound, ExternalCatalogInbound):
                     external_inbound = catalog_inbound.inbound
-                    # uri is either a literal link or an "@name:slug" reference resolved from the
-                    # external-subscriptions file; an unresolved reference is silently skipped.
-                    uri = resolve_reference(external_inbound.uri, resolved_inbounds)
+                    uri = resolve_reference(external_inbound, resolved_inbounds)
                     if uri and uri.strip():
-                        delivered_tags.append(tag)
+                        delivered_inbound_ids.append(inbound_id)
                         links.append(_normalize_link(uri.strip(), external_inbound.label, keep_fragment=True))
                     continue
 
@@ -195,22 +195,22 @@ class SubscriptionService:
                 # Emit ONLY this allowed inbound's link, relabelled with our friendly label
                 # (the panel fragment is the inbound remark, not our control-plane label).
                 data = node_data[node.id]
-                link = data.links_by_tag.get(tag)
+                link = data.links_by_inbound_id.get(inbound_id)
                 if link:
-                    delivered_tags.append(tag)
+                    delivered_inbound_ids.append(inbound_id)
                     links.append(_normalize_link(link, node_inbound.label))
         finally:
             await asyncio.gather(*(self._close_node_client(client) for client in node_clients.values()))
 
-        metadata = subscription_metadata(state, type_id)
+        metadata = subscription_metadata(state, profile_id)
         return BuiltSubscription(
             client=client,
             links=links,
             metadata=metadata,
-            public_url=self.public_url_for_client(client, type_id),
+            public_url=self.public_url_for_client(client, state.subscription_types[profile_id].code),
             subscription_userinfo=_build_subscription_userinfo(metadata.subscription_userinfo, traffic),
             node_errors=tuple(node_errors),
-            delivered_tags=tuple(delivered_tags),
+            delivered_inbound_ids=tuple(delivered_inbound_ids),
             failed_node_ids=tuple(i for i, item in node_data.items() if item.error),
         )
 
@@ -221,7 +221,7 @@ class SubscriptionService:
         client: XuiNodeClient,
         email: str,
     ) -> _NodeSubscriptionData:
-        links_by_tag: dict[str, str] = {}
+        links_by_inbound_id: dict[str, str] = {}
         fallbacks: dict[str, list[tuple[str, str]]] = {}
         links_fetched = False
         error = None
@@ -238,15 +238,15 @@ class SubscriptionService:
                     targets = fallbacks.setdefault(fallback, []) if fallback and fallback != email else None
                     remark = remarks.get(inbound.xui_inbound_id)
                     if remark and remark in personal:
-                        links_by_tag[inbound.tag] = personal[remark]
+                        links_by_inbound_id[inbound.id] = personal[remark]
                     elif remark and targets is not None:
-                        targets.append((inbound.tag, remark))
+                        targets.append((inbound.id, remark))
 
                 async def read_fallback(fallback: str, targets: list[tuple[str, str]]) -> None:
                     by_remark = _links_by_remark(await client.get_client_links(fallback))
-                    for tag, remark in targets:
+                    for inbound_id, remark in targets:
                         if remark in by_remark:
-                            links_by_tag[tag] = by_remark[remark]
+                            links_by_inbound_id[inbound_id] = by_remark[remark]
 
                 # A failed fallback must not discard the personal links or the other accounts' links.
                 results = await asyncio.gather(
@@ -263,13 +263,15 @@ class SubscriptionService:
                         traffic = await client.get_client_traffic(fallback)
                 except Exception:  # noqa: BLE001 - traffic is non-fatal
                     traffic = None
-                return _NodeSubscriptionData(links_by_tag, traffic, error)
+                return _NodeSubscriptionData(links_by_inbound_id, traffic, error)
         except TimeoutError:
             if links_fetched:
-                return _NodeSubscriptionData(links_by_tag, error=error)
-            return _NodeSubscriptionData(links_by_tag, error=f"timed out after {self._node_fetch_timeout_seconds:g}s")
+                return _NodeSubscriptionData(links_by_inbound_id, error=error)
+            return _NodeSubscriptionData(
+                links_by_inbound_id, error=f"timed out after {self._node_fetch_timeout_seconds:g}s"
+            )
         except Exception as exc:  # noqa: BLE001 - keep partial subscriptions available when one node is down.
-            return _NodeSubscriptionData(links_by_tag, error=str(exc))
+            return _NodeSubscriptionData(links_by_inbound_id, error=str(exc))
 
     async def _close_node_client(self, client: XuiNodeClient) -> None:
         close = getattr(client, "close", None)

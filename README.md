@@ -54,7 +54,7 @@ Public subscription URLs depend on the domain, port and route above. The databas
 
 Telegram `/start` access is closed by default. Set `VPN_TELEGRAM_ALLOWED_CHAT_ID` to require membership in a Telegram chat/channel, set `VPN_TELEGRAM_ALLOWED_USER_IDS=*` to allow everyone, or set `VPN_TELEGRAM_ALLOWED_USER_IDS` to a comma-separated allowlist of Telegram user IDs.
 
-Subscription types are configured in `subscriptionTypes`. Each type owns its ordered inbound tags and its complete delivery profile, including its announcement, title, support URL, update interval, user-info header and Happ settings. The admin panel starts on `default` («Основная»). A client can override a type's list through `subscriptionInbounds`; an absent key uses that type's list, and an empty list serves no connections. Provisioning and `make sync` use the union of the managed inbounds required by all types. Leave a type's routing field empty to omit Happ rules from that subscription. Telegram admin commands `/announce`, `/unannounce` and `/set_routing` edit the default type.
+Subscription profiles are keyed by UUID in `subscriptionTypes`. Each profile has a public `code` and owns its ordered list of inbound UUIDs and its complete delivery profile, including its announcement, title, support URL, update interval, user-info header and Happ settings. The admin panel starts on `default` («Основная»). A client can override a type's list through `subscriptionInbounds`; an absent key uses that type's list, and an empty list serves no connections. Provisioning and `make sync` use the union of the managed inbounds required by all types. Leave a type's routing field empty to omit Happ rules from that subscription. Telegram admin commands `/announce`, `/unannounce` and `/set_routing` edit the default type.
 
 Existing default and Abroad URLs keep their paths, e.g. `/s/<token>` and `/s/abroad/<token>`. Additional types use `/s/<token>?typeId=<id>`, including when deployed behind a legacy route prefix. Telegram `/abroad` issues the Abroad link when that type is configured. Older snapshots and backups are read with their original assignments, including the previous Abroad fallback. When edited, each type keeps its own effective settings.
 
@@ -84,7 +84,7 @@ Inbound labels are unique: they name an inbound both for people and for monitori
 - `critical: true` marks a failure that needs attention sooner than failures on other inbounds.
 - `outage: true` marks a known outage. Monitoring stops reporting the failure and watches for recovery. Clients still see the same label.
 
-`GET /catalog/metrics` on the app's local HTTP bind (not published through nginx) exposes one `vpn_inbound_info{tag, name, node, provider, critical, outage}` series per inbound for Prometheus; `name` is the label, `node` the host of an own node, `provider` the external subscription name.
+`GET /catalog/metrics` on the app's local HTTP bind (not published through nginx) exposes one `vpn_inbound_info{inbound_id, name, node, provider, critical, outage}` series per inbound for Prometheus; `name` is the label, `node` the host of an own node, `provider` the external subscription name.
 
 An inbound switched off on its panel (`enable: false`) gets no link in any subscription until it is switched back on.
 
@@ -116,7 +116,7 @@ To recover the full database, stop the service, configure the matching `VPN_STOR
 make restore-data BACKUP=/path/to/control-plane.db
 ```
 
-`make restore-data` also accepts a legacy JSON file or a gzip archive with `data.json` at its root. Supply the environment values referenced by the legacy configuration. Restoring into an empty database imports the legacy Telegram and HTTP backup tokens from the environment. On an existing database, changed configuration becomes a new revision and the current service credentials are preserved.
+`make restore-data` also accepts a legacy JSON file or a gzip archive with `data.json` at its root. Supply the environment values referenced by the legacy configuration. Restoring into an empty database imports the legacy Telegram and HTTP backup tokens from the environment. On an existing database, changed configuration becomes a new revision and the current service credentials are preserved. The importer matches active records to their UUIDs and rejects ambiguous matches. A record present only in the JSON backup receives a new UUID. To recover the exact identities of deleted records, restore a SQLite backup or a saved revision.
 
 Start the service:
 
@@ -212,21 +212,27 @@ Reuse inbounds from an upstream subscription feed by declaring it in the configu
 
 ```json
 "externalSubscriptions": [
-  { "name": "blanc", "url": "https://.../sub", "updateInterval": 60}
+  { "id": "911ad025-af88-42ac-b204-dd7cf157dada", "name": "blanc", "url": "https://example.test/sub", "updateInterval": 60 }
 ]
 ```
 
 A background job (also runnable manually with `make resolve-external-subscriptions`) fetches each feed, keeps inbounds whose label matches the optional `inboundFilter` regex, and updates the cache in `control-plane.db`. It generates a `slug` from each label (e.g. `Netherlands, Extra Whitelist Delta` becomes `netherlands-extra-whitelist-delta`).
 
-Reference a resolved inbound from `externalInbounds` by putting `@<name>:<slug>` (exact) or `@<name>:~<regex>` (first match) in `uri`:
+An external inbound selects a feed by UUID. A `slug` selector finds an exact entry. A `regex` selector picks the first matching label in feed order.
 
 ```json
 "externalInbounds": [
-  { "tag": "blanc-de", "label": "🇩🇪 Германия", "uri": "@blanc:~франкфурт" }
+  {
+    "id": "72d48088-3d0d-4b55-87ec-2b01e1e6e75f",
+    "label": "🇩🇪 Германия",
+    "feedId": "911ad025-af88-42ac-b204-dd7cf157dada",
+    "selectorKind": "regex",
+    "selector": "франкфурт"
+  }
 ]
 ```
 
-Clients see and reference the `tag` and `label` you set here. The app resolves the upstream link at request time and skips it if the reference has no match.
+Clients see the configured label. Renaming a feed or an inbound preserves the assignment. The app resolves the upstream link at request time and skips it if the selector has no match.
 
 ## Commands
 

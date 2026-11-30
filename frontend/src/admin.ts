@@ -1,9 +1,8 @@
 import { createContext, useContext, useState } from "react";
 import { errorMessage } from "./api";
-import type { Change, ConfigurationView, Request, State } from "./api";
+import type { Change, ConfigurationView, Entity, EntityChange, Provider, Request, State } from "./api";
+import { entityChangeKey } from "./draft";
 import type { Draft, DraftItem, DraftPreview } from "./draft";
-
-type Entity = "client" | "node" | "inbound" | "provider";
 
 interface Admin {
   state: ConfigurationView;
@@ -13,7 +12,7 @@ interface Admin {
   draft?: Draft;
   put: (key: string, item?: DraftItem) => void;
   stage: (change: Change, title?: string, note?: string) => void;
-  refreshProvider: (name: string) => Promise<void>;
+  refreshProvider: (feedId: Provider["id"]) => Promise<void>;
 }
 
 export const AdminContext = createContext<Admin | null>(null);
@@ -46,19 +45,13 @@ export function useDraftForm<T extends object>(
   return { value, edits, issue: item?.issue, update, reset: () => put(key) };
 }
 
-export function useCreation(kind: Entity, identifier?: string) {
+export function useCreation<K extends Entity>(kind: K, id?: string) {
   const { draft } = useAdmin();
-  if (identifier === undefined) return undefined;
-  return Object.values(draft?.items ?? {}).find((item) => {
-    const change = item.change;
-    if (!change || change.kind !== kind || change.key) return false;
-    const data = change.data as { id?: number; tag?: string; name?: string };
-    const identity =
-      kind === "client"
-        ? change.requestId?.replaceAll("-", "").toLowerCase()
-        : String(data.id ?? data.tag ?? data.name);
-    return identity === identifier;
-  })?.change;
+  if (id === undefined) return undefined;
+  const change = draft?.items[entityChangeKey(kind, id)]?.change;
+  return change && change.kind === `create-${kind}`
+    ? (change as EntityChange<K>)
+    : undefined;
 }
 
 export function useOperation() {

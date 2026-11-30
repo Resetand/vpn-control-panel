@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ApiError } from "./api";
-import type { Change, ConfigurationView, Preview, Request } from "./api";
+import type { Change, ConfigurationView, Entity, Preview, Request } from "./api";
 
 export interface DraftItem {
   change?: Change;
@@ -19,31 +19,25 @@ export type DraftPreview = ConfigurationView & Preview & {
   previousTypeLabels?: Record<string, string>;
 };
 
-export function changeKey(change: Change): string {
-  const data = change.data as
-    | { id?: number; tag?: string; name?: string }
-    | undefined;
-  if (change.kind === "restore") return `restore/${change.clientId ?? ""}`;
-  const identity =
-    change.key ??
-    change.requestId ??
-    change.clientId ??
-    data?.id ??
-    data?.tag ??
-    data?.name;
-  return `${change.kind}/${identity ?? ""}`;
+export function entityChangeKey(kind: Entity | `create-${Entity}` | `delete-${Entity}`, id: string) {
+  return `${kind.replace(/^create-/, "")}/${id}`;
 }
 
-export function clientDraftId(requestId: string): string {
-  return requestId.replaceAll("-", "").toLowerCase();
+export function changeKey(change: Change): string {
+  if (change.kind === "restore") return `restore/${change.clientId ?? ""}`;
+  return "id" in change ? entityChangeKey(change.kind, change.id) : change.kind;
 }
 
 export function prepareDraft(draft: Draft) {
   const order: Partial<Record<Change["kind"], number>> = {
     restore: 0,
+    "create-node": 1,
+    "create-provider": 1,
     node: 1,
     provider: 1,
+    "create-inbound": 2,
     inbound: 2,
+    "create-client": 3,
     settings: 3,
     client: 3,
   };
@@ -139,67 +133,49 @@ export function showPendingAdditions(
     externalSubscriptions: [...live.config.externalSubscriptions],
     externalInbounds: [...live.config.externalInbounds],
   };
-  const tags = new Set(
-    [
-      ...config.nodes.flatMap((node) => node.inbounds),
-      ...config.externalInbounds,
-    ].map((inbound) => inbound.tag),
-  );
   for (const change of changes) {
-    if (change.key || !change.data) continue;
-    const data = change.data;
-    if (change.kind === "client" && change.requestId) {
-      const id = clientDraftId(change.requestId);
-      if (!config.clients.some((client) => client.id === id)) {
-        const { subscriptionInbounds, ...client } = data as Omit<
-          ConfigurationView["config"]["clients"][number],
-          "id" | "subscriptionInbounds"
-        > & { subscriptionInbounds?: Record<string, string[] | null> };
-        const overrides = Object.fromEntries(
-          Object.entries(subscriptionInbounds ?? {}).flatMap(
-            ([typeId, tags]) => (tags === null ? [] : [[typeId, tags]]),
-          ),
-        );
-        config.clients.push({ ...client, id, subscriptionInbounds: overrides });
-      }
-    } else if (change.kind === "node" && "id" in data) {
-      const { apiToken: _token, ...node } =
-        data as ConfigurationView["config"]["nodes"][number] & {
-          apiToken: string;
-        };
-      if (!config.nodes.some((item) => item.id === node.id))
-        config.nodes.push({ ...node, inbounds: [] });
-    } else if (change.kind === "provider") {
-      const { name, updateInterval, inboundFilter } =
-        data as ConfigurationView["config"]["externalSubscriptions"][number];
-      if (
-        !config.externalSubscriptions.some((provider) => provider.name === name)
-      )
-        config.externalSubscriptions.push({
-          name,
-          updateInterval,
-          inboundFilter,
-        });
-    } else if (change.kind === "inbound") {
-      const { nodeId, ...inbound } =
-        data as ConfigurationView["config"]["nodes"][number]["inbounds"][number] & {
-          nodeId?: number;
-        };
-      if (tags.has(inbound.tag)) continue;
-      tags.add(inbound.tag);
-      if (nodeId == null) {
-        const { uri, ...external } =
-          inbound as ConfigurationView["config"]["externalInbounds"][number];
-        config.externalInbounds.push({
-          ...external,
-          uri: uri?.startsWith("@") ? uri : undefined,
-        });
-      } else
+    if (change.kind === "create-client") {
+      const { id, data } = change;
+      if (config.clients.some((client) => client.id === id)) continue;
+      const overrides = Object.entries(data.subscriptionInbounds ?? {}).flatMap(
+        ([profileId, inboundIds]) => inboundIds === null ? [] : [[profileId, inboundIds]],
+      );
+      config.clients.push({
+        id,
+        xuiEmail: "",
+        comment: data.comment,
+        subscriptionInbounds: Object.fromEntries(overrides),
+      });
+    } else if (change.kind === "create-node") {
+      const { id, data } = change;
+      if (config.nodes.some((node) => node.id === id)) continue;
+      const { host, port, scheme, basePath, label, xuiFallbackClientEmail } = data;
+      if (host === undefined || port === undefined) continue;
+      config.nodes.push({ id, host, port, scheme, basePath, label, xuiFallbackClientEmail, inbounds: [] });
+    } else if (change.kind === "create-provider") {
+      const { id, data } = change;
+      if (config.externalSubscriptions.some((provider) => provider.id === id)) continue;
+      const { name, updateInterval, inboundFilter } = data;
+      if (name === undefined || updateInterval === undefined) continue;
+      config.externalSubscriptions.push({ id, name, updateInterval, inboundFilter });
+    } else if (change.kind === "create-inbound") {
+      const { id, data } = change;
+      if (config.externalInbounds.some((inbound) => inbound.id === id) ||
+          config.nodes.some((node) => node.inbounds.some((inbound) => inbound.id === id))) continue;
+      const { nodeId, label, critical, outage, xuiInboundId, xuiFallbackClientEmail, feedId, selectorKind, selector } = data;
+      if (label === undefined) continue;
+      const inbound = { id, label, critical, outage };
+      if (nodeId && xuiInboundId !== undefined) {
         config.nodes = config.nodes.map((node) =>
           node.id === nodeId
-            ? { ...node, inbounds: [...node.inbounds, inbound] }
+            ? { ...node, inbounds: [...node.inbounds, { ...inbound, xuiInboundId, xuiFallbackClientEmail }] }
             : node,
         );
+      } else if (feedId && selectorKind && selector !== undefined) {
+        config.externalInbounds.push({ ...inbound, feedId, selectorKind, selector });
+      } else if (!nodeId) {
+        config.externalInbounds.push(inbound);
+      }
     }
   }
   return { ...live, config };

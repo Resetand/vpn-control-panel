@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from uuid import NAMESPACE_URL, uuid5
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -35,15 +35,16 @@ from vpn_control_plane.data.revisions import (
 )
 from vpn_control_plane.data.secrets import Cipher
 from vpn_control_plane.data.subscription_types import DEFAULT_SUBSCRIPTION_TYPE
+from vpn_control_plane.data.upgrade import SCHEMA_VERSION, SNAPSHOT_FORMAT, upgrade_v1
 
 if TYPE_CHECKING:
     from vpn_control_plane.config import Settings
 
-SCHEMA_VERSION = 1
-SNAPSHOT_FORMAT = 1
 PANEL_LOCK_TIMEOUT = 30.0
-IMPORT_NAMESPACE = uuid5(NAMESPACE_URL, "vpn-control-plane/import/v1")
-EMPTY_CONFIGURATION: RawConfiguration = {"subscriptionTypes": {"default": {"label": "Основная", "inboundTags": []}}}
+
+
+type RecordOrigins = dict[tuple[RecordKind, str], int]
+type RestoreConfiguration = Callable[[ControlPlaneState | None, str | None, RecordOrigins, int], RawConfiguration]
 
 
 class StateValidationError(ValueError):
@@ -62,8 +63,8 @@ class RevisionConflictError(ValueError):
         super().__init__(f"configuration changed to revision {current_revision}")
 
 
-def _available_panel_id(clients: list[ClientRecord], *, preferred: str | None = None) -> str:
-    assigned_ids = {client.id for client in clients}
+def _available_xui_email(clients: list[ClientRecord], *, preferred: str | None = None) -> str:
+    assigned_ids = {client.xui_email for client in clients}
     candidate = preferred or secrets.token_hex(4)
     while candidate in assigned_ids:
         candidate = secrets.token_hex(4)
@@ -120,13 +121,15 @@ class ControlPlaneStore:
                     version = db.execute("PRAGMA user_version").fetchone()[0]
                     if initialize and version == 0 and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
                         self._create_schema(db)
-                    elif version != SCHEMA_VERSION:
+                    elif version != SCHEMA_VERSION and not (write and version == 1):
                         raise StateValidationError(self.data_file, f"unsupported SQLite schema version {version}")
                     check = db.execute("SELECT key_fingerprint FROM service_settings WHERE id=1").fetchone()
                     if check is None or not hmac.compare_digest(
                         check[0], self.cipher.fingerprint("storage-key-check/v1")
                     ):
                         raise StateValidationError(self.data_file, "storage key does not match the database")
+                    if version == 1:
+                        upgrade_v1(db, self.cipher)
                     yield db
                     db.commit()
                 except BaseException:
@@ -161,7 +164,13 @@ class ControlPlaneStore:
             if not _head(db):
                 self._publish(
                     db,
-                    self.validate_raw(EMPTY_CONFIGURATION),
+                    self.validate_raw(
+                        {
+                            "subscriptionTypes": {
+                                str(uuid4()): {"code": DEFAULT_SUBSCRIPTION_TYPE, "label": "Основная", "inboundIds": []}
+                            }
+                        }
+                    ),
                     ConfigurationRevision(1, datetime.now(UTC), "Система", "Исходная конфигурация"),
                 )
 
@@ -270,15 +279,15 @@ class ControlPlaneStore:
         with self.connection() as db:
             return relational.read_inbounds(db)
 
-    def subscription(self, token: str, type_id: str) -> tuple[SubscriptionConfiguration, ClientRecord] | None:
+    def subscription(self, token: str, code: str) -> tuple[SubscriptionConfiguration, ClientRecord] | None:
         with self.connection() as db:
-            return relational.read_subscription(db, token, type_id, self.cipher)
+            return relational.read_subscription(db, token, code, self.cipher)
 
     def client_subscription(
-        self, client_id: str, type_id: str
+        self, client_id: str, profile_id: str
     ) -> tuple[SubscriptionConfiguration, ClientRecord] | None:
         with self.connection() as db:
-            return relational.read_subscription_for_client(db, client_id, type_id, self.cipher)
+            return relational.read_subscription_for_client(db, client_id, profile_id, self.cipher)
 
     def has_subscription_type(self, code: str) -> bool:
         with self.connection() as db:
@@ -289,7 +298,7 @@ class ControlPlaneStore:
             return relational.read_client_targets(db, client_id, self.cipher)
 
     def admin_configuration(
-        self, screen: relational.AdminScreen, *, client_id: str | None = None, tag: str | None = None
+        self, screen: relational.AdminScreen, *, client_id: str | None = None, inbound_id: str | None = None
     ) -> tuple[ConfigurationRevision, AdminConfiguration]:
         with self.connection() as db:
             row = db.execute(
@@ -297,7 +306,9 @@ class ControlPlaneStore:
             ).fetchone()
             if row is None:
                 raise StateValidationError(self.data_file, "configuration is missing")
-            state = relational.read_admin_configuration(db, self.cipher, screen, client_id=client_id, tag=tag)
+            state = relational.read_admin_configuration(
+                db, self.cipher, screen, client_id=client_id, inbound_id=inbound_id
+            )
             return _revision(row), state
 
     def snapshot(self) -> ConfigurationSnapshot:
@@ -317,17 +328,6 @@ class ControlPlaneStore:
             raise StateValidationError(self.data_file, f"unknown revision or snapshot format: {revision_id}")
         rows: relational.SnapshotRows = json.loads(self.cipher.decrypt(row[1]))
         return rows
-
-    def _same_identities(self, db: sqlite3.Connection, first: int, second: int) -> bool:
-        if first == second:
-            return True
-        return relational.snapshot_identities(self._snapshot_rows(db, first)) == relational.snapshot_identities(
-            self._snapshot_rows(db, second)
-        )
-
-    def same_revision_identities(self, first: int, second: int) -> bool:
-        with self.connection() as db:
-            return self._same_identities(db, first, second)
 
     def read_revision(self, revision_id: int) -> ConfigurationSnapshot | None:
         with self.connection() as db:
@@ -366,8 +366,6 @@ class ControlPlaneStore:
         *,
         previous: ControlPlaneState | None = None,
         restored_from: int | None = None,
-        renames: relational.Renames | None = None,
-        importing: bool = False,
         apply: bool = False,
     ) -> None:
         if restored_from is not None:
@@ -377,8 +375,6 @@ class ControlPlaneStore:
             state,
             self.cipher,
             self._token_salt(db),
-            renames=renames,
-            identity_namespace=uuid5(IMPORT_NAMESPACE, str(revision.id)) if importing else None,
         )
         rows = relational.export_rows(db)
         blob = self.cipher.encrypt(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
@@ -412,8 +408,6 @@ class ControlPlaneStore:
         raw: RawConfiguration,
         revision: ConfigurationRevision,
         application: RawConfiguration | None = None,
-        *,
-        renames: relational.Renames | None = None,
     ) -> None:
         state = self.validate_raw(raw)
         with self._transaction(write=True, initialize=True) as db:
@@ -425,8 +419,6 @@ class ControlPlaneStore:
                 state,
                 revision,
                 previous=relational.read_state(db, self.cipher) if head else None,
-                importing=True,
-                renames=renames,
             )
             if application is not None:
                 self._finish_attempt(db, self._begin_attempt(db, revision.id), application)
@@ -439,22 +431,18 @@ class ControlPlaneStore:
         actor: str,
         description: str,
         restored_from: int | None = None,
-        renames: relational.Renames | None = None,
         apply: bool = False,
     ) -> ConfigurationRevision:
         head = _head(db)
         current = relational.read_state(db, self.cipher)
-        preserved_ids = not renames or not any(renames.values())
-        if preserved_ids and restored_from is not None:
-            preserved_ids = self._same_identities(db, head, restored_from)
-        if preserved_ids and same_configuration(_raw(current), _raw(state)):
+        if same_configuration(_raw(current), _raw(state)):
             return _revision(
                 db.execute(
                     "SELECT id,created_at,actor,description,restored_from FROM config_revision WHERE id=?", (head,)
                 ).fetchone()
             )
         result = ConfigurationRevision(head + 1, datetime.now(UTC), actor, description, restored_from)
-        self._publish(db, state, result, previous=current, restored_from=restored_from, renames=renames, apply=apply)
+        self._publish(db, state, result, previous=current, restored_from=restored_from, apply=apply)
         return result
 
     def commit(
@@ -466,7 +454,6 @@ class ControlPlaneStore:
         description: str,
         apply: bool = False,
         restored_from: int | None = None,
-        renames: relational.Renames | None = None,
     ) -> ConfigurationRevision:
         state = self.validate_raw(raw)
         with self.connection(write=True) as db:
@@ -480,70 +467,83 @@ class ControlPlaneStore:
                 description=description,
                 apply=apply,
                 restored_from=restored_from,
-                renames=renames,
             )
 
     def restore(
-        self, raw: RawConfiguration, *, telegram_token: str | None = None, backup_token: str | None = None
+        self,
+        raw: RawConfiguration | None = None,
+        *,
+        prepare: RestoreConfiguration | None = None,
+        telegram_token: str | None = None,
+        backup_token: str | None = None,
     ) -> ConfigurationRevision:
-        """Publish a restored configuration. Bootstrap service credentials only on a fresh database."""
-        state = self.validate_raw(raw)
+        """Publish a restored configuration, optionally preparing it against the live revision."""
+        if (raw is None) == (prepare is None):
+            raise ValueError("provide a configuration or a restore preparation function")
+        state = self.validate_raw(raw) if raw is not None else None
         with self._transaction(write=True, initialize=True) as db:
-            if not _head(db):
+            head = _head(db)
+            if prepare is not None:
+                current = relational.read_state(db, self.cipher) if head else None
+                origins = self._record_origins(db, current) if current is not None else {}
+                state = self.validate_raw(prepare(current, self._token_salt(db), origins, head + 1))
+            assert state is not None
+            if not head:
                 first = ConfigurationRevision(1, datetime.now(UTC), "Резервная копия", "Конфигурация восстановлена")
                 self._publish(db, state, first)
                 self._set_service_credentials(db, telegram_token=telegram_token, backup_token=backup_token)
                 return first
             return self._commit(db, state, actor="Резервная копия", description="Конфигурация восстановлена")
 
+    def _record_origins(self, db: sqlite3.Connection, state: ControlPlaneState) -> RecordOrigins:
+        return {
+            (kind, identity): origin
+            for kind, identity in revision_records(state)
+            if (
+                origin := db.execute(
+                    "SELECT min(revision_id) FROM config_revision_change WHERE kind = ? AND identity = ?",
+                    (kind, self.cipher.fingerprint(identity)),
+                ).fetchone()[0]
+            )
+            is not None
+        }
+
     def update_subscription(
         self, field: Literal["announce", "routing"], value: str | None, *, actor: str, description: str
     ) -> None:
         with self.connection(write=True) as db:
             state = relational.read_state(db, self.cipher)
-            profile = state.subscription_types[DEFAULT_SUBSCRIPTION_TYPE]
+            profile = next(p for p in state.subscription_types.values() if p.code == DEFAULT_SUBSCRIPTION_TYPE)
             setattr(profile, field, value or None)
             if field == "routing" and not value:
                 profile.routing_enable = None
             self._commit(db, state, actor=actor, description=description)
 
-    def create_manual_client(self, new_record: Callable[[str], ClientRecord]) -> ClientRecord:
+    def reserve_client(
+        self, *, comment: str, telegram_id: str | None, generate_token: Callable[[], str]
+    ) -> ClientRecord:
+        """Reserve the panel identity and public key before contacting any node."""
         with self.connection(write=True) as db:
+            existing = relational.read_client_for_telegram(db, telegram_id, self.cipher) if telegram_id else None
+            if existing and existing.sub_id:
+                return existing
             state = relational.read_state(db, self.cipher)
-            record = new_record(_available_panel_id(state.clients))
-            state.clients.append(record)
+            if existing:
+                record = existing.model_copy(
+                    update={"sub_id": generate_token(), "legacy_sub_id": existing.effective_sub_id}
+                )
+                state.clients = [record if c.id == record.id else c for c in state.clients]
+            else:
+                record = ClientRecord(
+                    id=str(uuid4()),
+                    xuiEmail=_available_xui_email(state.clients, preferred=telegram_id),
+                    comment=comment,
+                    telegramId=telegram_id,
+                    subId=generate_token(),
+                )
+                state.clients.append(record)
             self._commit(db, state, actor="Telegram", description="Клиент зарегистрирован")
             return record
-
-    def upsert_client(
-        self,
-        client_id: str,
-        update: Callable[[ClientRecord | None], ClientRecord],
-        *,
-        actor: str,
-        description: str,
-        telegram_id: str | None = None,
-    ) -> ClientRecord:
-        with self.connection(write=True) as db:
-            existing = (
-                relational.read_client_for_telegram(db, telegram_id, self.cipher)
-                if telegram_id is not None
-                else relational.read_client(db, client_id, self.cipher)
-            )
-            updated = update(existing)
-            if updated == existing:
-                return updated
-            state = relational.read_state(db, self.cipher)
-            if existing is None and telegram_id is not None:
-                panel_id = _available_panel_id(state.clients, preferred=updated.id)
-                updated = updated.model_copy(update={"id": panel_id})
-            state.clients = (
-                [updated if c.id == existing.id else c for c in state.clients]
-                if existing
-                else [*state.clients, updated]
-            )
-            self._commit(db, self.validate_raw(_raw(state)), actor=actor, description=description)
-            return updated
 
     @staticmethod
     def _begin_attempt(db: sqlite3.Connection, revision_id: int) -> int:

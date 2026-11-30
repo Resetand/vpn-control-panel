@@ -4,27 +4,36 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import Field, ValidationError
 
 from vpn_control_plane.admin.configuration import (
-    Change,
+    ENTITY_COLLECTIONS,
+    ClientOperation,
+    CommandModel,
     ConfigurationOperation,
     Difference,
     Document,
     EditConflictError,
     EditError,
+    InboundOperation,
+    NodeOperation,
+    NodePatch,
     PlannedOperation,
+    ProviderOperation,
+    ProviderPatch,
+    RestoreOperation,
     affected_clients,
     assignment_effects,
-    checked,
     differences,
     edit_operations,
     effective,
-    fields_from,
+    patch_fields,
     pick,
     update_fields,
 )
@@ -36,15 +45,14 @@ from vpn_control_plane.data.models import (
     ExternalSubscriptionRecord,
     NodeCatalogInbound,
     NodeRecord,
+    SelectorKind,
     build_inbound_catalog,
-    effective_inbound_tags,
-    parse_external_subscription_ref,
+    effective_inbound_ids,
 )
 from vpn_control_plane.data.relational import AdminScreen
-from vpn_control_plane.data.revisions import ConfigurationRevision
+from vpn_control_plane.data.revisions import ConfigurationRevision, RecordKind
 from vpn_control_plane.data.store import ControlPlaneStore, RevisionConflictError, StateValidationError
-from vpn_control_plane.data.subscription_types import DEFAULT_SUBSCRIPTION_TYPE
-from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, match_reference
+from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, match_reference, source_definition
 from vpn_control_plane.external_subscriptions.service import ExternalSubscriptionService
 from vpn_control_plane.http.admin_auth import AdminAuth
 from vpn_control_plane.provisioning import generate_subscription_id
@@ -56,11 +64,21 @@ from vpn_control_plane.xui.client import XuiError
 logger = logging.getLogger(__name__)
 
 OWNER = "Владелец"
+CREATION_RECORDS: dict[str, RecordKind] = {
+    "create-client": "client",
+    "create-node": "node",
+    "create-inbound": "inbound",
+    "create-provider": "provider",
+}
 CHANGE_NAMES = {
     "settings": "Настройки подписок",
+    "create-client": "Создан клиент",
     "client": "Клиент",
+    "create-node": "Создан узел",
     "node": "Узел",
+    "create-inbound": "Создано подключение",
     "inbound": "Подключение",
+    "create-provider": "Создана внешняя подписка",
     "provider": "Внешняя подписка",
     "delete-client": "Удалён клиент",
     "delete-node": "Удалён узел",
@@ -70,21 +88,56 @@ CHANGE_NAMES = {
 }
 
 
-class ApplyRequest(BaseModel):
-    provider: str | None = None
+class ApplyRequest(CommandModel):
+    pass
 
 
-class ConfigurationDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class ConfigurationDraft(CommandModel):
     revision: int = Field(ge=1)
     changes: list[ConfigurationOperation]
 
 
-class DiscoveryRequest(BaseModel):
-    key: str | None = None
-    data: Document | None = None
-    query: str | None = None
+class DiscoveryRequest[Patch: CommandModel](CommandModel):
+    id: UUID | None = None
+    data: Patch | None = None
     draft: ConfigurationDraft | None = None
+
+
+class ProviderDiscoveryRequest(DiscoveryRequest[ProviderPatch]):
+    selectorKind: SelectorKind | None = None
+    selector: str | None = None
+
+
+class StateScope(CommandModel):
+    screen: AdminScreen | Literal["inbound"] | None = None
+    clientId: UUID | None = None
+    inboundId: UUID | None = None
+
+
+class HistoryScope(CommandModel):
+    clientId: UUID | None = None
+    inboundId: UUID | None = None
+    nodeId: UUID | None = None
+    feedId: UUID | None = None
+    profileId: UUID | None = None
+
+    def record(self) -> tuple[RecordKind, str] | None:
+        ids: list[tuple[RecordKind, UUID | None]] = [
+            ("client", self.clientId),
+            ("inbound", self.inboundId),
+            ("node", self.nodeId),
+            ("provider", self.feedId),
+            ("subscription", self.profileId),
+        ]
+        selected = [(kind, str(value)) for kind, value in ids if value is not None]
+        if len(selected) > 1:
+            raise HTTPException(422, "Выберите одну запись для фильтра истории")
+        return selected[0] if selected else None
+
+
+class HistoryPage(HistoryScope):
+    before: int | None = Field(default=None, ge=1)
+    limit: int = Field(default=30, ge=1, le=100)
 
 
 @dataclass
@@ -94,7 +147,6 @@ class ConfigurationEdit:
     changes: list[Difference]
     affected: list[Document]
     keys: list[str | None]
-    origins: dict[str, dict[str, str | None]]
     restored_from: int | None = None
 
 
@@ -108,9 +160,58 @@ def public_config(state: ControlPlaneState | AdminConfiguration) -> Document:
     for provider in config["externalSubscriptions"]:
         provider.pop("url", None)
     for entry in config["externalInbounds"]:
-        if not entry.get("uri", "").startswith("@"):
-            entry.pop("uri", None)
+        entry.pop("uri", None)
     return config
+
+
+def feed_result(name: str, ok: bool) -> Document:
+    return {"name": name, "ok": ok, "detail": "Источник обновлён" if ok else "Источник недоступен"}
+
+
+def entity_names(raw: Document) -> dict[str, str]:
+    result = {}
+    for client in raw.get("clients", []):
+        result[client["id"]] = client.get("comment") or client["id"][:8]
+    for node in raw.get("nodes", []):
+        result[node["id"]] = node.get("label") or node["host"]
+        for entry in node.get("inbounds", []):
+            result[entry["id"]] = entry["label"]
+    result.update((entry["id"], entry["label"]) for entry in raw.get("externalInbounds", []))
+    result.update((feed["id"], feed["name"]) for feed in raw.get("externalSubscriptions", []))
+    return result
+
+
+def names_for_changes(changes: list[Difference], names: dict[str, str]) -> dict[str, str]:
+    referenced: set[str] = set()
+    for change in changes:
+        referenced.update(change.path)
+        field = change.path[-1]
+        if field not in ENTITY_COLLECTIONS | {"subscriptionTypes", "feedId", "inboundIds"} and (
+            len(change.path) != 4 or change.path[0] != "clients" or change.path[2] != "subscriptionInbounds"
+        ):
+            continue
+        for value in (change.before, change.after):
+            if isinstance(value, str):
+                referenced.add(value)
+            elif isinstance(value, list):
+                referenced.update(item for item in value if isinstance(item, str))
+    return {identity: name for identity, name in names.items() if identity in referenced}
+
+
+def concerns_record(difference: Difference, record: tuple[RecordKind, str]) -> bool:
+    kind, entity_id = record
+    path = difference.path
+    if kind == "inbound":
+        return path[:2] == ("externalInbounds", entity_id) or (
+            len(path) >= 4 and path[0] == "nodes" and path[2:4] == ("inbounds", entity_id)
+        )
+    collections = {
+        "client": "clients",
+        "node": "nodes",
+        "provider": "externalSubscriptions",
+        "subscription": "subscriptionTypes",
+    }
+    return path[:2] == (collections[kind], entity_id)
 
 
 def make_admin_router(
@@ -132,26 +233,27 @@ def make_admin_router(
     ) -> Document:
         resolved = cache.load_labels(state.external_subscriptions)
         available = {
-            p.name: [r.model_dump(by_alias=True) for r in resolved.get(p.name, [])]
-            for p in state.external_subscriptions
+            provider.id: [entry.model_dump(by_alias=True) for entry in resolved.get(provider.id, [])]
+            for provider in state.external_subscriptions
         }
-        matches = {}
+        matches: Document = {}
         for entry in state.external_inbounds:
-            ref = parse_external_subscription_ref(entry.uri or "")
-            if ref is not None:
-                match = match_reference(ref, resolved.get(ref.name, []))
-                matches[entry.tag] = {"label": match.label, "slug": match.slug} if match else None
+            if entry.feed_id is not None and entry.selector_kind is not None and entry.selector is not None:
+                match = match_reference(entry.selector_kind, entry.selector, resolved.get(entry.feed_id, []))
+                matches[entry.id] = {"label": match.label, "slug": match.slug} if match else None
         links = {}
         if include_links:
             clients = {client.id for client in state.clients}
             links = {
-                c.id: {
-                    type_id: subscriptions.public_url_for_client(c, type_id)
-                    for type_id in state.subscription_types
-                    if type_id in published.subscription_types
+                client.id: {
+                    profile_id: subscriptions.public_url_for_client(
+                        client, published.subscription_types[profile_id].code
+                    )
+                    for profile_id in state.subscription_types
+                    if profile_id in published.subscription_types
                 }
-                for c in published.clients
-                if c.id in clients
+                for client in published.clients
+                if client.id in clients
             }
         return {
             "revision": revision,
@@ -168,42 +270,55 @@ def make_admin_router(
             return report
         return {"status": "not_requested", "results": []}
 
-    def published_configuration(screen: AdminScreen | None, client_id: str | None, tag: str | None) -> Document:
+    def published_configuration(
+        screen: AdminScreen | Literal["inbound"] | None, client_id: str | None, inbound_id: str | None
+    ) -> Document:
         state: ControlPlaneState | AdminConfiguration
         if screen is None:
             snapshot = store.snapshot()
             revision, state = snapshot.revision, store.validate_raw(snapshot.raw)
         else:
-            revision, state = store.admin_configuration(screen, client_id=client_id, tag=tag)
+            projection = "history" if screen == "inbound" else screen
+            revision, state = store.admin_configuration(projection, client_id=client_id, inbound_id=inbound_id)
+            if screen == "client" and client_id is not None and not state.clients:
+                raise HTTPException(404, "Клиент отсутствует")
+            if screen == "inbound" and not (state.nodes or state.external_inbounds):
+                raise HTTPException(404, "Подключение отсутствует")
         return {
             **configuration_view(revision.id, state, state, include_links=screen in (None, "client")),
             "application": application_report(revision),
         }
 
     @api.get("/state")
-    async def read_configuration(
-        screen: AdminScreen | None = None, clientId: str | None = None, tag: str | None = None
-    ) -> Document:
+    async def read_configuration(scope: Annotated[StateScope, Query()]) -> Document:
         # An in-flight save or retry can still be writing its result.
         async with apply_lock:
-            return await asyncio.to_thread(published_configuration, screen, clientId, tag)
+            return await asyncio.to_thread(
+                published_configuration,
+                scope.screen,
+                str(scope.clientId) if scope.clientId else None,
+                str(scope.inboundId) if scope.inboundId else None,
+            )
 
     async def apply_configuration(before: ControlPlaneState | None, after: ControlPlaneState) -> list[Document]:
-        sources = {p.name: p for p in before.external_subscriptions} if before else {}
-        refresh = {p.name for p in after.external_subscriptions if sources.get(p.name) != p}
+        previous_feeds = (
+            {provider.id: source_definition(provider) for provider in before.external_subscriptions} if before else {}
+        )
+        changed_feeds = {
+            provider.id: provider.name
+            for provider in after.external_subscriptions
+            if previous_feeds.get(provider.id) != source_definition(provider)
+        }
         results = []
-        if refresh:
+        if changed_feeds:
             try:
-                statuses = await feeds.refresh_selected(refresh)
+                statuses = await feeds.refresh_selected(set(changed_feeds))
             except OSError:
                 results.append(
                     {"name": "Внешние подписки", "ok": False, "detail": "Не удалось записать кэш источников"}
                 )
             else:
-                for name, ok in statuses.items():
-                    results.append(
-                        {"name": name, "ok": ok, "detail": "Источник обновлён" if ok else "Источник недоступен"}
-                    )
+                results.extend(feed_result(changed_feeds[feed_id], ok) for feed_id, ok in statuses.items())
         report = await ClientSyncService(store, default_vless_flow=settings.default_vless_flow).sync(
             previous=before, current=after
         )
@@ -247,50 +362,43 @@ def make_admin_router(
             }
         return report
 
-    def prepare_draft(
-        draft: ConfigurationDraft, *, require_node_id: bool = True
-    ) -> tuple[int, ControlPlaneState, ConfigurationEdit]:
+    def prepare_draft(draft: ConfigurationDraft) -> tuple[int, ControlPlaneState, ConfigurationEdit]:
         snap = store.snapshot()
         current = store.validate_raw(snap.raw)
         current_clients = {client.id: client for client in current.clients}
-        planned_client_ids: set[str] = set()
         operations = []
-        for change in draft.changes:
-            client_id = subscription_id = ""
-            if change.kind == "client" and change.key is None:
-                if change.requestId is None:
-                    raise HTTPException(422, "Для нового клиента укажите requestId.")
-                client_id = change.requestId.hex
-                if client_id in planned_client_ids:
-                    raise HTTPException(422, "Один requestId используется для нескольких новых клиентов.")
-                planned_client_ids.add(client_id)
-                prior_client = current_clients.get(client_id)
-                subscription_id = (prior_client.sub_id if prior_client else None) or generate_subscription_id()
-            if require_node_id and change.kind == "node" and change.key is None and change.data.get("id") is None:
-                raise HTTPException(422, "Укажите ID нового узла.")
-            historic = (
-                store.read_revision(change.version) if change.kind == "restore" and change.version is not None else None
-            )
-            operations.append(PlannedOperation(change, client_id, subscription_id, historic.raw if historic else None))
+        creations: set[tuple[RecordKind, str]] = set()
+        for command in draft.changes:
+            if (
+                isinstance(command, ClientOperation | NodeOperation | InboundOperation | ProviderOperation)
+                and (kind := CREATION_RECORDS.get(command.kind)) is not None
+            ):
+                record = (kind, str(command.id))
+                if record in creations:
+                    raise HTTPException(409, "Черновик повторно использует ID новой записи.")
+                creations.add(record)
+            subscription_id = None
+            if isinstance(command, ClientOperation) and command.kind == "create-client":
+                previous = current_clients.get(str(command.id))
+                subscription_id = (previous.sub_id if previous else None) or generate_subscription_id()
+            historic = store.read_revision(command.version) if isinstance(command, RestoreOperation) else None
+            operations.append(PlannedOperation(command, subscription_id, historic.raw if historic else None))
 
-        def project(raw: Document, original: ControlPlaneState, base_revision: int) -> ConfigurationEdit:
-            working, keys, origins, restored_from = edit_operations(raw, operations)
+        def project(raw: Document, original: ControlPlaneState, revision: int) -> ConfigurationEdit:
+            for record in creations:
+                # Check against this projection's revision so an active replay can be recognized against its own base.
+                if store.list_revisions(before=revision + 1, limit=1, record=record):
+                    raise EditConflictError("ID уже принадлежал опубликованной записи.")
+            working, keys, restored_from = edit_operations(raw, operations)
             state = store.validate_raw(working)
             working = state.model_dump(mode="json", by_alias=True, exclude_none=True)
             changes = differences(raw, working)
-            if (
-                not changes
-                and restored_from is not None
-                and not store.same_revision_identities(base_revision, restored_from)
-            ):
-                changes.append(Difference(("Идентификаторы объектов",), "Текущие", f"Из версии {restored_from}"))
             return ConfigurationEdit(
                 working if changes else raw,
                 state,
                 changes,
                 affected_clients(original, state),
                 keys,
-                origins,
                 restored_from,
             )
 
@@ -302,16 +410,13 @@ def make_admin_router(
                 raise HTTPException(409, "Конфигурация изменилась. Проверьте обновлённые данные.")
             original = store.validate_raw(base.raw)
             wanted = project(base.raw, original, base.revision.id)
-            unchanged = ConfigurationEdit(snap.raw, current, [], [], wanted.keys, {})
+            unchanged = ConfigurationEdit(snap.raw, current, [], [], wanted.keys)
             concurrent = {item.path: item for item in differences(base.raw, snap.raw)}
             if wanted.restored_from is not None:
-                if same_configuration(wanted.raw, snap.raw) and (
-                    snap.revision.restored_from == wanted.restored_from
-                    or store.same_revision_identities(snap.revision.id, wanted.restored_from)
-                ):
+                if same_configuration(wanted.raw, snap.raw):
                     return snap.revision.id, current, unchanged
                 raise HTTPException(409, "Конфигурация изменилась. Проверьте восстановление заново.")
-            if not wanted.changes or all(concurrent.get(item.path) == item for item in wanted.changes):
+            if wanted.changes and all(concurrent.get(item.path) == item for item in wanted.changes):
                 return snap.revision.id, current, unchanged
             try:
                 latest = project(snap.raw, current, snap.revision.id)
@@ -327,20 +432,22 @@ def make_admin_router(
         except EditError as exc:
             raise HTTPException(422, str(exc)) from None
         except (ValueError, TypeError, KeyError):
-            raise HTTPException(422, "Проверьте обязательные поля, имена, ссылки и уникальность тегов.") from None
+            raise HTTPException(422, "Проверьте обязательные поля, имена, ссылки и уникальность записей.") from None
 
-    async def commit_draft(draft: ConfigurationDraft, *, require_node_id: bool = True) -> Document:
+    async def commit_draft(draft: ConfigurationDraft) -> Document:
         async with apply_lock:
-            revision, before, proposed = await asyncio.to_thread(prepare_draft, draft, require_node_id=require_node_id)
+            revision, before, proposed = await asyncio.to_thread(prepare_draft, draft)
             description = f"Изменения конфигурации · {len(draft.changes)}"
             key = proposed.keys[-1] if proposed.keys else None
             if len(draft.changes) == 1:
                 change = draft.changes[0]
                 description = CHANGE_NAMES[change.kind]
-                if change.kind == "restore":
+                if isinstance(change, RestoreOperation):
                     description += f" №{change.version}"
                 if key:
-                    description += " · " + key
+                    name = entity_names(proposed.raw).get(key) or entity_names(public_config(before)).get(key)
+                    if name:
+                        description += " · " + name
             try:
                 saved = await asyncio.to_thread(
                     store.commit,
@@ -350,7 +457,6 @@ def make_admin_router(
                     description=description,
                     apply=True,
                     restored_from=proposed.restored_from,
-                    renames=proposed.origins,
                 )
             except RevisionConflictError:
                 raise HTTPException(409, "Конфигурация изменилась. Обновите предпросмотр.") from None
@@ -381,11 +487,9 @@ def make_admin_router(
             "keys": proposed.keys,
         }
         if scoped:
-            result["previousNames"] = {
-                tag: entry.inbound.label for tag, entry in build_inbound_catalog(published).items()
-            }
+            result["previousNames"] = entity_names(public_config(published))
             result["previousTypeLabels"] = {
-                code: profile.label for code, profile in published.subscription_types.items()
+                profile_id: profile.label for profile_id, profile in published.subscription_types.items()
             }
         return result
 
@@ -393,45 +497,10 @@ def make_admin_router(
     async def save_draft(draft: ConfigurationDraft) -> Document:
         return await commit_draft(draft)
 
-    @api.post("/preview")
-    def preview(change: Change) -> Document:
-        revision, _, proposed = prepare_draft(
-            ConfigurationDraft(revision=change.revision, changes=[change]), require_node_id=False
-        )
-        return {
-            "revision": revision,
-            "changes": [item.public() for item in proposed.changes],
-            "affected": proposed.affected,
-        }
-
-    @api.post("/changes")
-    async def save(change: Change) -> Document:
-        result = await commit_draft(
-            ConfigurationDraft(revision=change.revision, changes=[change]), require_node_id=False
-        )
-        result.pop("keys", None)
-        return result
-
     @api.post("/apply")
-    async def apply(body: ApplyRequest) -> Document:
+    async def apply(body: ApplyRequest | None = None) -> Document:
         async with apply_lock:
             snap = await asyncio.to_thread(store.snapshot)
-            if body.provider is not None:
-                results = await feeds.refresh_selected({body.provider})
-                if body.provider not in results:
-                    raise HTTPException(404, "Источник отсутствует")
-                ok = results[body.provider]
-                return {
-                    "revision": snap.revision.id,
-                    "applicationStatus": "complete" if ok else "partial",
-                    "application": [
-                        {
-                            "name": body.provider,
-                            "ok": ok,
-                            "detail": "Источник обновлён" if ok else "Источник недоступен",
-                        }
-                    ],
-                }
             # A restart during the retry must not expose an earlier successful receipt.
             attempt = await asyncio.to_thread(store.begin_application, snap.revision.id)
             report = await apply_revision(snap.revision.id, attempt, None, store.validate_raw(snap.raw))
@@ -441,17 +510,31 @@ def make_admin_router(
                 "applicationStatus": report["status"],
             }
 
+    @api.post("/feeds/{feed_id}/refresh")
+    async def refresh_feed(feed_id: UUID) -> Document:
+        async with apply_lock:
+            snap = await asyncio.to_thread(store.snapshot)
+            state = store.validate_raw(snap.raw)
+            provider = next((item for item in state.external_subscriptions if item.id == str(feed_id)), None)
+            if provider is None:
+                raise HTTPException(404, "Источник отсутствует")
+            results = await feeds.refresh_selected({provider.id})
+            if provider.id not in results:
+                raise HTTPException(404, "Источник отсутствует")
+            ok = results[provider.id]
+            return {
+                "revision": snap.revision.id,
+                "applicationStatus": "complete" if ok else "partial",
+                "application": [feed_result(provider.name, ok)],
+            }
+
     @api.get("/history")
-    def history(
-        clientId: str | None = None,
-        tag: str | None = None,
-        before: int | None = Query(default=None, ge=1),
-        limit: int = Query(default=30, ge=1, le=100),
-    ) -> Document:
+    def history(scope: Annotated[HistoryPage, Query()]) -> Document:
+        limit = scope.limit
         revisions = store.list_revisions(
-            before=before,
+            before=scope.before,
             limit=limit + 1,
-            record=("client", clientId) if clientId is not None else ("inbound", tag) if tag is not None else None,
+            record=scope.record(),
         )
         return {
             "items": [
@@ -468,36 +551,47 @@ def make_admin_router(
         }
 
     @api.get("/history/{revision}")
-    def revision_changes(revision: int) -> Document:
+    def revision_changes(revision: int, scope: Annotated[HistoryScope, Query()]) -> Document:
+        record = scope.record()
         version = store.read_revision(revision)
         if version is None:
             raise HTTPException(404, "Версия отсутствует")
         prior = store.read_revision(revision - 1) if revision > 1 else None
         before = prior.raw if prior else {}
-        type_labels = {}
+        type_labels: dict[str, str] = {}
+        names: dict[str, str] = {}
         for raw in (before, version.raw):
-            for type_id, profile in raw.get("subscriptionTypes", {}).items():
-                try:
-                    type_labels[type_id] = profile["label"]
-                except (KeyError, ValueError):
-                    type_labels[type_id] = type_id
-        return {"changes": [d.public() for d in differences(before, version.raw)], "typeLabels": type_labels}
+            type_labels.update(
+                (profile_id, profile["label"]) for profile_id, profile in raw.get("subscriptionTypes", {}).items()
+            )
+            names.update(entity_names(raw))
+        changes = [
+            difference
+            for difference in differences(before, version.raw)
+            if record is None or concerns_record(difference, record)
+        ]
+        return {
+            "changes": [difference.public() for difference in changes],
+            "typeLabels": type_labels,
+            "names": names_for_changes(changes, names),
+        }
 
-    @api.get("/clients/{client_id:path}/delivery")
-    async def check_client_subscription(client_id: str, typeId: str = DEFAULT_SUBSCRIPTION_TYPE) -> Document:
-        selection = await asyncio.to_thread(store.client_subscription, client_id, typeId)
+    @api.get("/clients/{client_id}/delivery")
+    async def check_client_subscription(client_id: UUID, profileId: UUID) -> Document:
+        profile_id = str(profileId)
+        selection = await asyncio.to_thread(store.client_subscription, str(client_id), profile_id)
         if selection is None:
             raise HTTPException(404, "Клиент отсутствует")
         state, record = selection
-        if typeId not in state.subscription_types:
-            raise HTTPException(404, "Тип подписки отсутствует")
+        if profile_id not in state.subscription_types:
+            raise HTTPException(404, "Профиль подписки отсутствует")
         catalog = build_inbound_catalog(state)
-        actual = await subscriptions.build_for_client(state, record, type_id=typeId)
+        actual = await subscriptions.build_for_client(state, record, profile_id=profile_id)
         missing = []
-        for tag in effective_inbound_tags(state, record, typeId):
-            if tag in actual.delivered_tags:
+        for inbound_id in effective_inbound_ids(state, record, profile_id):
+            if inbound_id in actual.delivered_inbound_ids:
                 continue
-            item = catalog[tag]
+            item = catalog[inbound_id]
             if isinstance(item, NodeCatalogInbound):
                 reason = "узел недоступен" if item.node.id in actual.failed_node_ids else "3x-ui не вернула ссылку"
             else:
@@ -510,24 +604,23 @@ def make_admin_router(
         }
 
     def discovery_settings(
-        request: DiscoveryRequest, collection: str, model: type[NodeRecord] | type[ExternalSubscriptionRecord]
+        request: DiscoveryRequest[NodePatch] | ProviderDiscoveryRequest, collection: str
     ) -> Document:
-        data = request.data or {}
         try:
-            key_field = "id" if collection == "nodes" else "name"
-            row: Document = {}
-            if request.key is not None:
+            entity_id = str(request.id) if request.id else str(uuid4())
+            row: Document = {"id": entity_id}
+            if request.id is not None:
                 raw = prepare_draft(request.draft)[2].raw if request.draft else store.snapshot().raw
-                row = dict(pick(raw.get(collection, []), key_field, request.key, numeric_id=collection == "nodes"))
-            update_fields(row, checked(data, fields_from(model) - {"inbounds"}))
+                row = dict(pick(raw.get(collection, []), entity_id))
+            if request.data is not None:
+                update_fields(row, patch_fields(request.data))
             return row
         except (ValueError, TypeError):
             raise HTTPException(422, "Проверьте параметры источника") from None
 
     @api.post("/discover/node")
-    async def discover_node(request: DiscoveryRequest) -> Document:
-        row = await asyncio.to_thread(discovery_settings, request, "nodes", NodeRecord)
-        row.setdefault("id", 1)
+    async def discover_node(request: DiscoveryRequest[NodePatch]) -> Document:
+        row = await asyncio.to_thread(discovery_settings, request, "nodes")
         try:
             client = XuiNodeClient(NodeRecord.model_validate(row), timeout=8.0)
             try:
@@ -545,16 +638,14 @@ def make_admin_router(
             ) from None
 
     @api.post("/discover/provider")
-    async def discover_provider(request: DiscoveryRequest) -> Document:
-        row = await asyncio.to_thread(discovery_settings, request, "externalSubscriptions", ExternalSubscriptionRecord)
+    async def discover_provider(request: ProviderDiscoveryRequest) -> Document:
+        row = await asyncio.to_thread(discovery_settings, request, "externalSubscriptions")
         try:
             source = ExternalSubscriptionRecord.model_validate(row)
             entries = await feeds.discover(source)
             match = None
-            if request.query:
-                ref = parse_external_subscription_ref(f"@{source.name}:{request.query}")
-                if ref:
-                    match = match_reference(ref, entries)
+            if request.selectorKind is not None and request.selector is not None:
+                match = match_reference(request.selectorKind, request.selector, entries)
             return {
                 "entries": [entry.model_dump(exclude={"uri", "updated_at"}) for entry in entries],
                 "match": match.model_dump(exclude={"uri", "updated_at"}) if match else None,

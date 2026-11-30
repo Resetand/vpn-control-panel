@@ -16,7 +16,7 @@ from vpn_control_plane.data import (
     ExternalCatalogInbound,
     NodeCatalogInbound,
     NodeRecord,
-    provisioned_inbound_tags,
+    provisioned_inbound_ids,
 )
 from vpn_control_plane.data.store import PanelWriteTimeout
 from vpn_control_plane.xui import XuiClientInfo, XuiError, XuiInbound, XuiNodeClient, XuiNodeEndpoint
@@ -39,19 +39,6 @@ class ProvisioningResult:
     reused: int
 
 
-def client_email(client_id: str) -> str:
-    return f"{client_id}"
-
-
-def telegram_client_id(telegram_user_id: int | str) -> str:
-    return str(telegram_user_id).strip()
-
-
-def telegram_id_for_client_id(client_id: str) -> int | None:
-    client_id = client_id.strip()
-    return int(client_id) if client_id.isdecimal() else None
-
-
 def effective_telegram_id(record: ClientRecord) -> int | None:
     return int(record.telegram_id) if record.telegram_id is not None else None
 
@@ -68,14 +55,14 @@ def compute_node_flow(inbounds: list[XuiInbound], default_vless_flow: str) -> st
 
 def build_client_payload(
     *,
-    client_id: str,
+    xui_email: str,
     sub_id: str,
     comment: str,
     telegram_id: int | None,
     flow: str,
 ) -> JsonObject:
     payload: JsonObject = {
-        "email": client_email(client_id),
+        "email": xui_email,
         "subId": sub_id,
         "comment": comment,
         "enable": True,
@@ -98,8 +85,8 @@ def node_connection(node: NodeRecord) -> tuple[XuiNodeEndpoint, str]:
     return XuiNodeEndpoint.from_node(node), node.api_token
 
 
-def client_panel_fields(record: ClientRecord) -> tuple[str, str, int | None]:
-    return record.effective_sub_id, record.comment, effective_telegram_id(record)
+def client_panel_fields(record: ClientRecord) -> tuple[str, str, str, int | None]:
+    return record.xui_email, record.effective_sub_id, record.comment, effective_telegram_id(record)
 
 
 def client_node_targets(
@@ -107,9 +94,9 @@ def client_node_targets(
     record: ClientRecord,
     catalog: dict[str, NodeCatalogInbound | ExternalCatalogInbound],
 ) -> list[tuple[NodeRecord, list[int]]]:
-    targets: dict[int, tuple[NodeRecord, dict[int, None]]] = {}
-    for tag in provisioned_inbound_tags(state, record):
-        entry = catalog[tag]
+    targets: dict[str, tuple[NodeRecord, dict[int, None]]] = {}
+    for inbound_id in provisioned_inbound_ids(state, record):
+        entry = catalog[inbound_id]
         if isinstance(entry, NodeCatalogInbound):
             _, ids = targets.setdefault(entry.node.id, (entry.node, {}))
             ids[entry.inbound.xui_inbound_id] = None
@@ -118,7 +105,7 @@ def client_node_targets(
 
 def _target_signature(
     targets: list[tuple[NodeRecord, list[int]]],
-) -> dict[int, tuple[tuple[XuiNodeEndpoint, str], frozenset[int]]]:
+) -> dict[str, tuple[tuple[XuiNodeEndpoint, str], frozenset[int]]]:
     return {node.id: (node_connection(node), frozenset(ids)) for node, ids in targets}
 
 
@@ -143,12 +130,11 @@ async def reconcile_panel_client(
     if missing_inbounds:
         raise ProvisioningError(f"inbound(s) {missing_inbounds} not found")
 
-    email = client_email(record.id)
-    sub_id, comment, telegram_id = client_panel_fields(record)
+    email, sub_id, comment, telegram_id = client_panel_fields(record)
     if existing is None:
         flow = compute_node_flow([inbounds_by_id[i] for i in target_ids], default_vless_flow)
         payload = build_client_payload(
-            client_id=record.id, sub_id=sub_id, comment=comment, telegram_id=telegram_id, flow=flow
+            xui_email=email, sub_id=sub_id, comment=comment, telegram_id=telegram_id, flow=flow
         )
         if dry_run:
             logger.info("[dry-run] create client %s on inbounds %s", email, target_ids)
@@ -218,59 +204,24 @@ class ProvisioningService:
         comment: str,
         username: str | None = None,
     ) -> ProvisioningResult:
-        client_id = telegram_client_id(telegram_user_id)
-        telegram_id = telegram_id_for_client_id(client_id)
         display_comment = f"{comment} (@{username})" if username else comment
-        return await self.ensure_client(client_id, comment=display_comment, telegram_id=telegram_id, actor="Telegram")
+        return await self._issue(display_comment, str(telegram_user_id))
 
     async def issue_manual_client(self, *, comment: str) -> ProvisioningResult:
-        def new_record(client_id: str) -> ClientRecord:
-            return ClientRecord(id=client_id, subId=self._subscription_id_factory(), comment=comment)
+        return await self._issue(comment, None)
 
-        reserved = await asyncio.to_thread(self._store.create_manual_client, new_record)
-        return await self._apply_reserved_client(reserved)
-
-    async def ensure_client(
-        self,
-        client_id: str,
-        *,
-        comment: str = "",
-        telegram_id: int | None = None,
-        actor: str = "Система",
-    ) -> ProvisioningResult:
-        client_id = client_id.strip()
-        if not client_id:
-            raise ProvisioningError("client ID must not be empty")
-
-        def assign_subscription_id(current: ClientRecord | None) -> ClientRecord:
-            if current is None:
-                explicit_id = str(telegram_id) if telegram_id is not None else None
-                return ClientRecord(
-                    id=client_id, comment=comment, subId=self._subscription_id_factory(), telegramId=explicit_id
-                )
-            if current.sub_id is not None:
-                return current
-            return current.model_copy(
-                update={
-                    "sub_id": self._subscription_id_factory(),
-                    "legacy_sub_id": current.legacy_sub_id or current.id,
-                }
-            )
-
-        # Reserve the subscriber identity before any panel writes so every retry targets the same client.
+    async def _issue(self, comment: str, telegram_id: str | None) -> ProvisioningResult:
         reserved = await asyncio.to_thread(
-            self._store.upsert_client,
-            client_id,
-            assign_subscription_id,
-            actor=actor,
-            description="Клиент зарегистрирован",
-            telegram_id=str(telegram_id) if telegram_id is not None else None,
+            self._store.reserve_client,
+            comment=comment,
+            telegram_id=telegram_id,
+            generate_token=self._subscription_id_factory,
         )
         return await self._apply_reserved_client(reserved)
 
     async def _apply_reserved_client(self, reserved: ClientRecord) -> ProvisioningResult:
         try:
-            async with self._store.client_panel_writes(client_email(reserved.id)):
+            async with self._store.client_panel_writes(reserved.xui_email):
                 return await self._reconcile_client(reserved)
         except PanelWriteTimeout as exc:
             raise ProvisioningError(str(exc)) from exc
@@ -311,7 +262,7 @@ class ProvisioningService:
             listed = {inbound.id: inbound for inbound in await client.list_inbounds()}
             endpoint = str(URL(XuiNodeEndpoint.from_node(node).base_url))
             async with self._store.node_panel_writes(endpoint):
-                existing = await client.get_client(client_email(record.id))
+                existing = await client.get_client(record.xui_email)
                 return await reconcile_panel_client(
                     client, record, ids, listed, existing, default_vless_flow=self._default_vless_flow
                 )

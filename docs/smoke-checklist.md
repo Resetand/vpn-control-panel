@@ -15,7 +15,7 @@ Use this checklist against a disposable 3x-UI test node before cutover. Run it w
 1. Start the stack with `make start` and confirm `curl http://127.0.0.1:8080/health` returns `{"status":"ok"}`.
 2. From an allowed Telegram user, send `/start` in a private chat.
 3. Confirm the bot replies with one subscription URL and one QR code.
-4. In 3x-UI, confirm a new client exists for every managed inbound in the effective client tag list.
+4. In 3x-UI, confirm a new client exists for every managed inbound in the client’s effective inbound list.
 5. Confirm each 3x-UI client email is exactly `<xuiInboundId>_<telegram_user_id>` and `subId` equals the subscription identifier.
 6. Open the subscription URL in a VPN client and confirm the node-generated links connect successfully.
 7. Confirm the admin panel lists the new client and can generate the same subscription URL.
@@ -33,7 +33,7 @@ Use this checklist against a disposable 3x-UI test node before cutover. Run it w
 2. Confirm the response is HTTP 200 without redirect.
 3. Base64-decode the body and confirm it contains links generated from 3x-UI inbound API data plus the raw `externalInbounds[]` URI.
 4. Confirm decoded links end with a trailing newline.
-5. Confirm link order matches the selected type in the client's `subscriptionInbounds`, or that type's `inboundTags` when the client has no override.
+5. Confirm link order matches the selected type in the client's `subscriptionInbounds`, or that type's `inboundIds` when the client has no override.
 6. Confirm response headers include configured metadata such as `profile-title`, `profile-update-interval`, `profile-web-page-url`, `support-url`, `routing`, and `routing-enable`.
 7. For a migrated client, request `legacySubId` and confirm the response is HTTP 302 to the current public URL.
 

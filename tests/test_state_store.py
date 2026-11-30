@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from storage import seed_store
+from storage import client_id, inbound_id, profile_id, seed_configuration, seed_store
 from vpn_control_plane.data import (
     ClientRecord,
     ControlPlaneStore,
     RevisionConflictError,
     StateValidationError,
-    effective_inbound_tags,
-    provisioned_inbound_tags,
+    effective_inbound_ids,
+    provisioned_inbound_ids,
     subscription_metadata,
 )
 from vpn_control_plane.data.configuration import RawConfiguration
@@ -59,7 +59,7 @@ def legacy_configuration() -> RawConfiguration:
 
 def test_store_reads_normalized_legacy_configuration(tmp_path: Path) -> None:
     raw = normalize_legacy_configuration(legacy_configuration(), LEGACY_ENV)
-    store = seed_store(tmp_path / "state.db", raw)
+    store = seed_configuration(tmp_path / "state.db", raw)
 
     state = store.load_state()
 
@@ -67,15 +67,22 @@ def test_store_reads_normalized_legacy_configuration(tmp_path: Path) -> None:
     assert state.nodes[0].api_token == "eu-token"
     assert state.nodes[0].xui_fallback_client_email == "node-fallback@example.test"
     assert state.nodes[0].inbounds[0].xui_fallback_client_email == "inbound-fallback@example.test"
-    assert state.external_inbounds[0].tag == "extra"
-    assert state.clients[0].id == "123456789"
+    assert state.external_inbounds[0].id == inbound_id("extra")
+    assert state.clients[0].id == client_id("123456789")
+    assert state.clients[0].xui_email == "123456789"
     assert state.clients[0].telegram_id == "123456789"
     assert state.clients[0].effective_sub_id == "personal-token"
     assert state.clients[0].legacy_subscription_ids == {"123456789"}
-    assert effective_inbound_tags(state, state.clients[0]) == ["eu", "extra"]
-    assert state.subscription_types["default"].profile_title == "base64:VGVzdA=="
-    assert state.subscription_types["default"].happ_provider_id == state.subscription_types["abroad"].happ_provider_id
-    assert state.subscription_types["default"].routing_enable is True
+    assert effective_inbound_ids(state, state.clients[0], profile_id("default")) == [
+        inbound_id("eu"),
+        inbound_id("extra"),
+    ]
+    assert state.subscription_types[profile_id("default")].profile_title == "base64:VGVzdA=="
+    assert (
+        state.subscription_types[profile_id("default")].happ_provider_id
+        == state.subscription_types[profile_id("abroad")].happ_provider_id
+    )
+    assert state.subscription_types[profile_id("default")].routing_enable is True
 
 
 @pytest.mark.parametrize(
@@ -96,43 +103,46 @@ def test_imported_abroad_defaults_preserve_absent_and_empty_lists(
     raw["clients"] = [{"id": "123", **client_fields}]
     if global_abroad is not None:
         raw["defaultClientAbroadInboundTags"] = global_abroad
-    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
+    store = seed_configuration(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
 
     state = store.load_state()
 
-    assert effective_inbound_tags(state, state.clients[0], "abroad") == expected
+    assert effective_inbound_ids(state, state.clients[0], profile_id("abroad")) == [inbound_id(tag) for tag in expected]
 
 
 def test_provisioned_inbounds_cover_default_and_abroad_sets(tmp_path: Path) -> None:
     raw = legacy_configuration()
     raw["clients"] = [{"id": "123", "inboundTags": ["extra"], "abroadInboundTags": ["eu"]}]
-    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
+    store = seed_configuration(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
 
     state = store.load_state()
 
-    assert provisioned_inbound_tags(state, state.clients[0]) == ["extra", "eu"]
+    assert provisioned_inbound_ids(state, state.clients[0]) == [inbound_id("extra"), inbound_id("eu")]
 
 
 def test_legacy_types_project_independently_before_edits(tmp_path: Path) -> None:
     raw = legacy_configuration()
     raw["clients"] = [{"id": "123", "inbound_tags": [], "abroad_inbound_tags": None}]
     raw["default_client_abroad_inbound_tags"] = None
-    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
+    store = seed_configuration(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
     initial = store.snapshot()
     draft = store.snapshot().raw
-    draft["subscriptionTypes"]["default"]["inboundTags"].reverse()
-    draft["subscriptionTypes"]["default"]["profileTitle"] = "New title"
+    draft["subscriptionTypes"][profile_id("default")]["inboundIds"].reverse()
+    draft["subscriptionTypes"][profile_id("default")]["profileTitle"] = "New title"
 
     store.commit(draft, expected_revision=initial.revision.id, actor="Owner", description="Edit default")
     state = store.load_state()
 
-    assert state.subscription_types["default"].inbound_tags == ["extra", "eu"]
-    assert effective_inbound_tags(state, state.clients[0]) == []
-    assert effective_inbound_tags(state, state.clients[0], "abroad") == ["eu", "extra"]
-    assert subscription_metadata(state, "default").profile_title == "New title"
-    assert subscription_metadata(state, "abroad").profile_title == "Test (Abroad)"
+    assert state.subscription_types[profile_id("default")].inbound_ids == [inbound_id("extra"), inbound_id("eu")]
+    assert effective_inbound_ids(state, state.clients[0], profile_id("default")) == []
+    assert effective_inbound_ids(state, state.clients[0], profile_id("abroad")) == [
+        inbound_id("eu"),
+        inbound_id("extra"),
+    ]
+    assert subscription_metadata(state, profile_id("default")).profile_title == "New title"
+    assert subscription_metadata(state, profile_id("abroad")).profile_title == "Test (Abroad)"
     assert store.read_revision(initial.revision.id) == initial
-    assert store.list_revisions(record=("client", "123"), limit=10) == [initial.revision]
+    assert store.list_revisions(record=("client", client_id("123")), limit=10) == [initial.revision]
 
 
 def test_legacy_delivery_metadata_is_copied_to_each_subscription(tmp_path: Path) -> None:
@@ -148,10 +158,10 @@ def test_legacy_delivery_metadata_is_copied_to_each_subscription(tmp_path: Path)
         "routingEnable": True,
     }
     raw = normalize_legacy_configuration({"subscription": metadata}, {})
-    state = seed_store(tmp_path / "state.db", raw).load_state()
+    state = seed_configuration(tmp_path / "state.db", raw).load_state()
 
-    assert subscription_metadata(state, "default").model_dump(by_alias=True, exclude_none=True) == metadata
-    assert subscription_metadata(state, "abroad").model_dump(by_alias=True, exclude_none=True) == {
+    assert subscription_metadata(state, profile_id("default")).model_dump(by_alias=True, exclude_none=True) == metadata
+    assert subscription_metadata(state, profile_id("abroad")).model_dump(by_alias=True, exclude_none=True) == {
         key: value
         for key, value in {**metadata, "profileTitle": "VPN (Abroad)", "routingEnable": False}.items()
         if key != "routing"
@@ -171,7 +181,7 @@ def test_imports_intermediate_metadata_without_overwriting_type_fields(tmp_path:
             "announce": "Maintenance",
         },
     }
-    store = seed_store(
+    store = seed_configuration(
         tmp_path / "state.db", normalize_legacy_configuration(raw, {"HELP_URL": "https://example.test/help"})
     )
     initial = store.snapshot()
@@ -180,13 +190,13 @@ def test_imports_intermediate_metadata_without_overwriting_type_fields(tmp_path:
 
     state = store.load_state()
     assert store.read_revision(initial.revision.id) == initial
-    assert subscription_metadata(state, "default").profile_update_interval == 4
-    assert subscription_metadata(state, "default").announce is None
-    assert subscription_metadata(state, "abroad").profile_update_interval == 3
-    assert subscription_metadata(state, "abroad").support_url is None
-    assert subscription_metadata(state, "abroad").announce == "Maintenance"
-    assert subscription_metadata(state, "work").support_url == "https://example.test/help"
-    assert subscription_metadata(state, "work").announce == "Internal"
+    assert subscription_metadata(state, profile_id("default")).profile_update_interval == 4
+    assert subscription_metadata(state, profile_id("default")).announce is None
+    assert subscription_metadata(state, profile_id("abroad")).profile_update_interval == 3
+    assert subscription_metadata(state, profile_id("abroad")).support_url is None
+    assert subscription_metadata(state, profile_id("abroad")).announce == "Maintenance"
+    assert subscription_metadata(state, profile_id("work")).support_url == "https://example.test/help"
+    assert subscription_metadata(state, profile_id("work")).announce == "Internal"
 
 
 @pytest.mark.parametrize("cleared_routing", [None, ""])
@@ -205,8 +215,14 @@ def test_clearing_default_routing_removes_its_mode(tmp_path: Path, cleared_routi
     store.update_subscription("routing", cleared_routing, actor="Telegram", description="Routing cleared")
 
     types = store.snapshot().raw["subscriptionTypes"]
-    assert types["default"] == {"label": "Основная", "inboundTags": []}
-    assert types["work"] == work
+    assert types[profile_id("default")] == {"code": "default", "label": "Основная", "inboundIds": []}
+    assert types[profile_id("work")] == {
+        "code": "work",
+        "label": "Work",
+        "inboundIds": [],
+        "routing": "work policy",
+        "routingEnable": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -221,12 +237,22 @@ def test_clearing_default_routing_removes_its_mode(tmp_path: Path, cleared_routi
         ({"default": {"label": "Default", "inboundTags": []}}, {"travel": []}, "unknown subscription type"),
     ],
 )
-def test_invalid_subscription_types_do_not_publish(
-    tmp_path: Path, types: object, overrides: object, error: str
-) -> None:
+def test_invalid_subscription_types_do_not_publish(tmp_path: Path, types: dict, overrides: dict, error: str) -> None:
     store = seed_store(tmp_path / "state.db", {})
     initial = store.snapshot()
-    invalid = {"subscriptionTypes": types, "clients": [{"id": "1", "subscriptionInbounds": overrides}]}
+    invalid = {
+        "subscriptionTypes": {
+            profile_id(code): {"code": code, "label": p["label"], "inboundIds": []} for code, p in types.items()
+        },
+        "clients": [
+            {
+                "id": client_id("1"),
+                "xuiEmail": "1",
+                "subId": "client-token",
+                "subscriptionInbounds": {profile_id(code): ids for code, ids in overrides.items()},
+            }
+        ],
+    }
 
     with pytest.raises(StateValidationError, match=error):
         store.commit(invalid, expected_revision=initial.revision.id, actor="Owner", description="Invalid")
@@ -236,7 +262,7 @@ def test_invalid_subscription_types_do_not_publish(
 
 def test_legacy_client_keeps_implicit_subscription_alias(tmp_path: Path) -> None:
     raw = normalize_legacy_configuration({"clients": [{"id": "123", "comment": "Existing"}]}, {})
-    store = seed_store(tmp_path / "state.db", raw)
+    store = seed_configuration(tmp_path / "state.db", raw)
     [client] = store.load_state().clients
 
     assert client.effective_sub_id == "123"
@@ -255,7 +281,7 @@ def test_legacy_templates_are_resolved_once_in_storage(tmp_path: Path, monkeypat
         "NODE_PORT": "443",
         "PROFILE_TITLE": "base64:UmVzb2x2ZWQ=",
     }
-    store = seed_store(path, normalize_legacy_configuration(raw, environment))
+    store = seed_configuration(path, normalize_legacy_configuration(raw, environment))
     initial = store.snapshot()
     monkeypatch.setenv("EU_API_TOKEN", "changed-api-token")
     monkeypatch.setenv("PROFILE_TITLE", "Changed")
@@ -268,9 +294,9 @@ def test_legacy_templates_are_resolved_once_in_storage(tmp_path: Path, monkeypat
     assert loaded.nodes[0].host == "resolved.example.test"
     assert loaded.nodes[0].port == 443
     assert loaded.nodes[0].api_token == "eu-token"
-    assert subscription_metadata(loaded, "default").profile_title == "base64:UmVzb2x2ZWQ="
-    assert subscription_metadata(loaded, "abroad").profile_title == "Resolved (Abroad)"
-    assert subscription_metadata(loaded, "default").announce == "Maintenance"
+    assert subscription_metadata(loaded, profile_id("default")).profile_title == "base64:UmVzb2x2ZWQ="
+    assert subscription_metadata(loaded, profile_id("abroad")).profile_title == "Resolved (Abroad)"
+    assert subscription_metadata(loaded, profile_id("default")).announce == "Maintenance"
 
 
 def test_legacy_import_rejects_unresolved_environment_variable() -> None:
@@ -299,7 +325,7 @@ def test_legacy_import_rejects_unresolved_environment_variable() -> None:
         ),
         (
             lambda state: state.update({"clients": [{"id": "123", "inboundTags": ["eu", "eu"]}]}),
-            "duplicate inbound tag",
+            "duplicate inbound identity",
         ),
         (
             lambda state: state.update(
@@ -345,13 +371,15 @@ def test_verify_ready_accepts_initialized_database(tmp_path: Path) -> None:
 
 def test_client_writes_update_current_state_and_revision(tmp_path: Path) -> None:
     raw = normalize_legacy_configuration(legacy_configuration(), LEGACY_ENV)
-    store = seed_store(tmp_path / "state.db", raw)
+    store = seed_configuration(tmp_path / "state.db", raw)
     initial = store.snapshot()
     existing_nodes = store.load_nodes()
     existing_clients = store.load_state().clients
-    added = ClientRecord(id="123", comment="Test", subId="legacy")
+    added = ClientRecord(id=client_id("123"), xuiEmail="123", comment="Test", subId="legacy")
 
-    store.upsert_client(added.id, lambda _: added, actor="Owner", description="Add client")
+    raw = store.snapshot().raw
+    raw["clients"].append(added.model_dump(by_alias=True, exclude_none=True))
+    store.commit(raw, expected_revision=initial.revision.id, actor="Owner", description="Add client")
 
     current = store.snapshot()
     assert store.load_state().clients == [*existing_clients, added]
@@ -363,10 +391,20 @@ def test_client_writes_update_current_state_and_revision(tmp_path: Path) -> None
 def test_invalid_client_assignment_does_not_publish(tmp_path: Path) -> None:
     store = seed_store(tmp_path / "state.db", {})
     initial = store.snapshot()
-    invalid = ClientRecord(id="123", subscriptionInbounds={"default": ["unknown"]})
+    invalid = ClientRecord(
+        id=client_id("123"),
+        xuiEmail="123",
+        subId="secret",
+        subscriptionInbounds={profile_id("default"): [inbound_id("unknown")]},
+    )
 
-    with pytest.raises(StateValidationError, match="unknown inbound tag"):
-        store.upsert_client(invalid.id, lambda _: invalid, actor="Owner", description="Invalid assignment")
+    with pytest.raises(StateValidationError, match="unknown inbound"):
+        store.commit(
+            {**initial.raw, "clients": [invalid.model_dump(by_alias=True)]},
+            expected_revision=initial.revision.id,
+            actor="Owner",
+            description="Invalid assignment",
+        )
 
     assert store.snapshot() == initial
     assert store.list_revisions() == [initial.revision]
@@ -375,7 +413,7 @@ def test_invalid_client_assignment_does_not_publish(tmp_path: Path) -> None:
 def test_inbound_flags_round_trip_through_storage(tmp_path: Path) -> None:
     raw = legacy_configuration()
     raw["externalInbounds"][0].update(critical=True, outage=True)
-    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
+    store = seed_configuration(tmp_path / "state.db", normalize_legacy_configuration(raw, LEGACY_ENV))
 
     loaded = store.load_state()
 
@@ -400,12 +438,12 @@ def test_subscription_type_order_is_saved_and_restored(tmp_path: Path) -> None:
     }
     store = seed_store(tmp_path / "state.db", {"subscriptionTypes": types})
     initial = store.snapshot()
-    reordered = {"subscriptionTypes": {"work": types["work"], "default": types["default"]}}
+    reordered = {**initial.raw, "subscriptionTypes": dict(reversed(initial.raw["subscriptionTypes"].items()))}
 
     changed = store.commit(reordered, expected_revision=initial.revision.id, actor="Owner", description="Reorder")
 
     assert changed.id != initial.revision.id
-    assert list(store.load_state().subscription_types) == ["work", "default"]
+    assert list(store.load_state().subscription_types) == [profile_id("work"), profile_id("default")]
 
     restored = store.commit(
         initial.raw,
@@ -415,23 +453,25 @@ def test_subscription_type_order_is_saved_and_restored(tmp_path: Path) -> None:
         restored_from=initial.revision.id,
     )
     assert restored.id == changed.id + 1
-    assert list(store.load_state().subscription_types) == ["default", "work"]
+    assert list(store.load_state().subscription_types) == [profile_id("default"), profile_id("work")]
 
 
 def test_client_override_update_preserves_resolved_tags_and_explicit_empty_list(tmp_path: Path) -> None:
     raw = legacy_configuration()
     raw["clients"] = [{"id": "123", "inboundTags": ["${{ env.ONLY_TAG }}"], "abroadInboundTags": ["extra"]}]
-    store = seed_store(tmp_path / "state.db", normalize_legacy_configuration(raw, {**LEGACY_ENV, "ONLY_TAG": "eu"}))
+    store = seed_configuration(
+        tmp_path / "state.db", normalize_legacy_configuration(raw, {**LEGACY_ENV, "ONLY_TAG": "eu"})
+    )
     [client] = store.load_state().clients
-    updated = client.model_copy(update={"subscription_inbounds": {"default": ["extra", "eu"], "abroad": []}})
+    assignments = {profile_id("default"): [inbound_id("extra"), inbound_id("eu")], profile_id("abroad"): []}
+    updated = client.model_copy(update={"subscription_inbounds": assignments})
 
-    store.upsert_client(updated.id, lambda _: updated, actor="Owner", description="Update overrides")
+    snap = store.snapshot()
+    snap.raw["clients"] = [updated.model_dump(by_alias=True, exclude_none=True)]
+    store.commit(snap.raw, expected_revision=snap.revision.id, actor="Owner", description="Update overrides")
 
     assert store.load_state().clients == [updated]
-    assert store.snapshot().raw["clients"][0]["subscriptionInbounds"] == {
-        "default": ["extra", "eu"],
-        "abroad": [],
-    }
+    assert store.snapshot().raw["clients"][0]["subscriptionInbounds"] == assignments
 
 
 def test_stale_edit_cannot_overwrite_published_telegram_change(tmp_path: Path) -> None:
@@ -487,7 +527,7 @@ def connect_for_publication(*args, **kwargs):
 
 store = ControlPlaneStore(Path(sys.argv[1]))
 raw = store.snapshot().raw
-raw['subscriptionTypes']['default']['announce'] = 'In flight'
+next(p for p in raw['subscriptionTypes'].values() if p['code']=='default')['announce'] = 'In flight'
 with patch.object(sqlite3, 'connect', connect_for_publication):
     store.commit(
         raw, expected_revision=int(sys.argv[3]), actor='Owner', description='In-flight change', apply=True,
@@ -511,7 +551,7 @@ with patch.object(sqlite3, 'connect', connect_for_publication):
     assert reopened.read_revision(stable.revision.id) == stable
     if committed:
         assert latest.revision.id == new_id
-        assert latest.raw["subscriptionTypes"]["default"]["announce"] == "In flight"
+        assert latest.raw["subscriptionTypes"][profile_id("default")]["announce"] == "In flight"
         assert reopened.list_revisions(limit=2) == [latest.revision, stable.revision]
         assert reopened.read_application(new_id) == {"status": "unverified", "results": []}
     else:

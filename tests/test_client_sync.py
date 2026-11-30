@@ -6,9 +6,8 @@ from typing import Any
 
 import pytest
 
-from storage import seed_store
+from storage import node_id, seed_store
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
-from vpn_control_plane.provisioning import client_email
 from vpn_control_plane.sync import ClientSyncService
 from vpn_control_plane.xui import XuiClientInfo, XuiInbound
 
@@ -66,7 +65,7 @@ def existing_client(
     tg_id: int | None = None,
 ) -> XuiClientInfo:
     client: JsonObject = {
-        "email": client_email(client_id),
+        "email": client_id,
         "comment": comment,
         "subId": sub_id,
         "uuid": f"uuid-{client_id}",
@@ -118,8 +117,10 @@ def prepare_store(tmp_path: Path, clients: list[JsonObject]) -> ControlPlaneStor
 def make_service(
     store: ControlPlaneStore, fakes: dict[int, FakeNodeClient], *, dry_run: bool = False
 ) -> ClientSyncService:
+    panels = {node_id(number): panel for number, panel in fakes.items()}
+
     def factory(node: NodeRecord) -> FakeNodeClient:
-        return fakes[node.id]
+        return panels[node.id]
 
     return ClientSyncService(store, node_client_factory=factory, dry_run=dry_run)  # type: ignore[arg-type]
 
@@ -137,7 +138,7 @@ async def test_creates_missing_client_with_full_payload(tmp_path: Path) -> None:
     assert report.updated == 0 and report.attached == 0
     payload, inbound_ids = node1.added[0]
     assert inbound_ids == [1]
-    assert payload["email"] == client_email("123")
+    assert payload["email"] == "123"
     assert payload["comment"] == "Alice"
     assert payload["subId"] == "sub-123"
     assert payload["tgId"] == 123
@@ -161,7 +162,7 @@ async def test_updates_existing_client_with_stale_fields_preserving_others(tmp_p
     assert report.created == 0 and report.attached == 0
     assert node1.added == []
     email, payload = node1.updated[0]
-    assert email == client_email("123")
+    assert email == "123"
     assert payload["comment"] == "Alice"
     assert payload["subId"] == "sub-new"
     assert payload["tgId"] == 123
@@ -198,7 +199,7 @@ async def test_attaches_missing_inbounds_without_field_update(tmp_path: Path) ->
 
     assert report.attached == 1
     assert report.updated == 0
-    assert node1.attached == [(client_email("123"), [2])]
+    assert node1.attached == [("123", [2])]
 
 
 @pytest.mark.asyncio
@@ -232,10 +233,10 @@ async def test_leaves_panel_only_clients_untouched(tmp_path: Path) -> None:
     )
     await make_service(store, {1: node1}).sync()
 
-    touched_emails = {email for email, _ in node1.updated} | {client_email("manual-999")}
-    assert all(email != client_email("manual-999") for email, _ in node1.updated)
+    touched_emails = {email for email, _ in node1.updated} | {"manual-999"}
+    assert all(email != "manual-999" for email, _ in node1.updated)
     assert node1.added == []
-    assert client_email("manual-999") in touched_emails  # sanity: it existed but was never written
+    assert "manual-999" in touched_emails  # sanity: it existed but was never written
 
 
 @pytest.mark.asyncio
@@ -254,7 +255,7 @@ async def test_node_failure_is_recorded_and_other_nodes_still_sync(tmp_path: Pat
     report = await make_service(store, {1: node1, 2: node2}).sync()
 
     assert len(report.node_errors) == 1
-    assert "node 1" in report.node_errors[0]
+    assert f"node {node_id(1)}" in report.node_errors[0]
     assert report.created == 1
     assert len(node2.added) == 1
     assert node1.closed is True and node2.closed is True
@@ -338,3 +339,19 @@ async def test_late_sync_and_new_publication_leave_panel_at_new_revision(tmp_pat
         await asyncio.gather(older, newer)
     assert [client["subId"] for _, client in node.updated] == ["old", "new"]
     assert not (await latest.sync()).updated
+
+
+@pytest.mark.asyncio
+async def test_delta_sync_follows_panel_email_when_client_uuid_stays_the_same(tmp_path: Path) -> None:
+    store = prepare_store(tmp_path, [{"id": "phone", "subId": "old-token", "inboundTags": ["n1a"]}])
+    before = store.load_state()
+    snapshot = store.snapshot()
+    snapshot.raw["clients"][0]["xuiEmail"] = "renamed-phone"
+    store.commit(snapshot.raw, expected_revision=snapshot.revision.id, actor="test", description="Update panel account")
+    node = FakeNodeClient(inbounds=[inbound(1)], clients=[existing_client("phone", inbound_ids=[1])])
+
+    report = await make_service(store, {1: node}).sync(previous=before)
+
+    assert report.created == 1
+    assert node.added[0][0]["email"] == "renamed-phone"
+    assert node.added[0][0]["subId"] == "old-token"

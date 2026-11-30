@@ -13,10 +13,8 @@ import {
 } from "@mantine/core";
 import { CircleAlert, Copy, ListFilter, Plus } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
-import type { Configuration, SubscriptionTypes } from "./api";
+import type { Client, Configuration, Node, SubscriptionTypes } from "./api";
 import { SortableConnections } from "./SortableConnections";
-
-const defaultSubscriptionType = "default";
 
 export function PageHeading({
   title,
@@ -85,6 +83,7 @@ export function CopyLink({ value }: { value: string }) {
   const [message, setMessage] = useState("");
   return (
     <Stack gap={6}>
+      <Text fw={650} size="sm">Ссылка подписки</Text>
       <div className="copy-link">
         <code>{value}</code>
         <ActionIcon
@@ -115,54 +114,56 @@ export function CopyLink({ value }: { value: string }) {
   );
 }
 
-export function useSubscriptionType(types: SubscriptionTypes) {
+export function useSubscriptionProfile(types: SubscriptionTypes) {
   const [params, setParams] = useSearchParams();
-  const requested = params.get("typeId");
-  const typeId =
+  const requested = params.get("profileId");
+  const defaultProfileId = Object.entries(types).find(([, profile]) => profile.code === "default")?.[0]
+    ?? Object.keys(types)[0];
+  const profileId =
     requested && Object.hasOwn(types, requested)
       ? requested
-      : defaultSubscriptionType;
+      : defaultProfileId;
 
-  function select(nextTypeId: string) {
+  function select(nextProfileId: string) {
     const next = new URLSearchParams(params);
-    if (nextTypeId === defaultSubscriptionType) next.delete("typeId");
-    else next.set("typeId", nextTypeId);
+    if (nextProfileId === defaultProfileId) next.delete("profileId");
+    else next.set("profileId", nextProfileId);
     setParams(next, { replace: true });
   }
 
   return {
-    typeId,
-    type: types[typeId],
+    profileId,
+    type: types[profileId],
     select,
-    path: (base: string) => subscriptionTypePath(base, typeId),
+    path: (base: string) => subscriptionProfilePath(base, profileId),
   };
 }
 
-export function subscriptionTypePath(path: string, typeId: string) {
-  return `${path}?${new URLSearchParams({ typeId })}`;
+export function subscriptionProfilePath(path: string, profileId: string) {
+  return `${path}?${new URLSearchParams({ profileId })}`;
 }
 
-export function subscriptionTypeLabels(types: SubscriptionTypes) {
+export function subscriptionProfileLabels(types: SubscriptionTypes) {
   return Object.fromEntries(
-    Object.entries(types).map(([typeId, { label }]) => [typeId, label]),
+    Object.entries(types).map(([profileId, { label }]) => [profileId, label]),
   );
 }
 
-export function SubscriptionTypeSelect({
+export function SubscriptionProfileSelect({
   types,
-  typeId,
+  profileId,
   select,
 }: {
   types: SubscriptionTypes;
-  typeId: string;
-  select: (typeId: string) => void;
+  profileId: string;
+  select: (profileId: string) => void;
 }) {
   return (
     <NativeSelect
       className="subscription-type"
       size="sm"
-      aria-label="Тип подписки"
-      value={typeId}
+      aria-label="Профиль"
+      value={profileId}
       data={Object.entries(types).map(([value, { label }]) => ({
         value,
         label,
@@ -176,11 +177,24 @@ export function inboundOptions(config: Configuration) {
   return [
     ...config.nodes.flatMap((node) => node.inbounds),
     ...config.externalInbounds,
-  ].map(({ tag, label }) => ({
-    value: tag,
-    label: `${label} · ${tag}`,
-    name: label,
-  }));
+  ].map(({ id, label }) => ({ value: id, label }));
+}
+
+export function clientName(client: Client) {
+  return client.comment || client.xuiEmail || "Новый клиент";
+}
+
+export function nodeName(node: Node) {
+  return node.label || node.host;
+}
+
+export function entityNames(config: Configuration): Record<string, string> {
+  return Object.fromEntries([
+    ...inboundOptions(config).map(({ value, label }) => [value, label]),
+    ...config.clients.map((client) => [client.id, clientName(client)]),
+    ...config.nodes.map((node) => [node.id, nodeName(node)]),
+    ...config.externalSubscriptions.map(({ id, name }) => [id, name]),
+  ]);
 }
 
 export type InboundOption = ReturnType<typeof inboundOptions>[number];
@@ -199,10 +213,10 @@ export function OrderEditor({
   onChange: (value: string[] | null) => void;
 }) {
   const inheritedMode = value === null;
-  const tags = value ?? inherited ?? [];
+  const inboundIds = value ?? inherited ?? [];
   const modes = [
-    { value: "inherited", label: "Общий набор" },
-    { value: "custom", label: "Свой набор" },
+    { value: "inherited", label: "Как в профиле" },
+    { value: "custom", label: "Настроить для клиента" },
   ];
 
   return (
@@ -216,10 +230,10 @@ export function OrderEditor({
           value={inheritedMode ? "inherited" : "custom"}
           data={modes}
           allowDeselect={false}
-          onChange={(mode) => onChange(mode === "custom" ? [...tags] : null)}
+          onChange={(mode) => onChange(mode === "custom" ? [...inboundIds] : null)}
         />
       )}
-      {tags.length === 0 ? (
+      {inboundIds.length === 0 ? (
         <Text size="sm" c="dimmed" className="empty-order">
           Набор пуст
         </Text>
@@ -227,9 +241,9 @@ export function OrderEditor({
         <SortableConnections
           title={title}
           editable={!inheritedMode}
-          items={tags.map((tag) => ({
-            tag,
-            name: catalog.find((option) => option.value === tag)?.name ?? tag,
+          items={inboundIds.map((id) => ({
+            id,
+            name: catalog.find((option) => option.value === id)?.label ?? id,
           }))}
           onChange={onChange}
         />
@@ -241,10 +255,10 @@ export function OrderEditor({
           value={null}
           searchable
           leftSection={<Plus size={16} />}
-          data={catalog.filter((option) => !tags.includes(option.value))}
+          data={catalog.filter((option) => !inboundIds.includes(option.value))}
           nothingFoundMessage="Нет доступных подключений"
-          onChange={(tag) => {
-            if (tag !== null) onChange([...tags, tag]);
+          onChange={(id) => {
+            if (id !== null) onChange([...inboundIds, id]);
           }}
         />
       )}

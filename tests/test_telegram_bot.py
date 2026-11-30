@@ -12,7 +12,7 @@ import pytest
 from aiogram.enums import ChatMemberStatus
 
 import vpn_control_plane.backup.secrets as backup_secrets
-from storage import seed_store
+from storage import client_id, profile_id, seed_store
 from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ClientRecord, ControlPlaneStore, subscription_metadata
 from vpn_control_plane.provisioning import ProvisioningResult
@@ -133,11 +133,24 @@ class FakeProvisioning:
         username: str | None,
     ) -> ProvisioningResult:
         self.telegram_calls.append({"id": telegram_user_id, "comment": comment, "username": username})
-        return ProvisioningResult(client=ClientRecord(id=str(telegram_user_id), comment=comment), created=1, reused=0)
+        return ProvisioningResult(
+            client=ClientRecord(
+                id=client_id(str(telegram_user_id)),
+                xuiEmail=str(telegram_user_id),
+                legacySubId=str(telegram_user_id),
+                comment=comment,
+            ),
+            created=1,
+            reused=0,
+        )
 
     async def issue_manual_client(self, *, comment: str) -> ProvisioningResult:
         self.issue_calls.append(comment)
-        return ProvisioningResult(client=ClientRecord(id="manual-1", comment=comment), created=1, reused=0)
+        return ProvisioningResult(
+            client=ClientRecord(id=client_id("manual-1"), xuiEmail="manual-1", subId="manual-1", comment=comment),
+            created=1,
+            reused=0,
+        )
 
 
 class FakeBot:
@@ -493,7 +506,7 @@ async def test_announce_and_unannounce_only_change_the_default_subscription(tmp_
 
     await handle_announce(cast(Any, FakeMessage("/announce Maintenance tonight", 1)), bot_services)
     state = bot_services.store.load_state()
-    assert {type_id: profile.announce for type_id, profile in state.subscription_types.items()} == {
+    assert {profile.code: profile.announce for profile in state.subscription_types.values()} == {
         "default": "Maintenance tonight",
         "abroad": "Travel notice",
         "work": "Internal notice",
@@ -501,7 +514,7 @@ async def test_announce_and_unannounce_only_change_the_default_subscription(tmp_
 
     await handle_unannounce(cast(Any, FakeMessage("/unannounce", 1)), bot_services)
     state = bot_services.store.load_state()
-    assert {type_id: profile.announce for type_id, profile in state.subscription_types.items()} == {
+    assert {profile.code: profile.announce for profile in state.subscription_types.values()} == {
         "default": None,
         "abroad": "Travel notice",
         "work": "Internal notice",
@@ -538,7 +551,7 @@ async def test_announce_is_admin_only_and_requires_text(tmp_path: Path) -> None:
     non_admin_message = FakeMessage("/announce No", 100)
 
     await handle_announce(cast(Any, non_admin_message), bot_services)
-    assert subscription_metadata(bot_services.store.load_state(), "default").announce is None
+    assert subscription_metadata(bot_services.store.load_state(), profile_id("default")).announce is None
     assert non_admin_message.answers == [{"text": "Доступ запрещен.", "kwargs": {}}]
 
     admin_message = FakeMessage("/announce", 1)
@@ -608,12 +621,12 @@ async def test_set_routing_is_admin_only_and_persists_valid_routing(tmp_path: Pa
     admin_message = FakeMessage(f"/set-routing {routing}", 1)
 
     await handle_set_routing(cast(Any, non_admin_message), bot_services)
-    assert subscription_metadata(bot_services.store.load_state(), "default").routing is None
+    assert subscription_metadata(bot_services.store.load_state(), profile_id("default")).routing is None
     assert non_admin_message.answers == [{"text": "Доступ запрещен.", "kwargs": {}}]
 
     await handle_set_routing(cast(Any, admin_message), bot_services)
-    assert subscription_metadata(bot_services.store.load_state(), "default").routing == routing
-    assert subscription_metadata(bot_services.store.load_state(), "work").routing == work_routing
+    assert subscription_metadata(bot_services.store.load_state(), profile_id("default")).routing == routing
+    assert subscription_metadata(bot_services.store.load_state(), profile_id("work")).routing == work_routing
     assert admin_message.answers == [{"text": "Routing обновлен.", "kwargs": {}}]
 
 
@@ -626,7 +639,7 @@ async def test_set_routing_rejects_missing_or_invalid_routing_without_mutating_s
     await handle_set_routing(cast(Any, missing_message), bot_services)
     await handle_set_routing(cast(Any, invalid_message), bot_services)
 
-    assert subscription_metadata(bot_services.store.load_state(), "default").routing is None
+    assert subscription_metadata(bot_services.store.load_state(), profile_id("default")).routing is None
     assert missing_message.answers == [
         {"text": "Укажите routing строку: /set_routing happ://routing/onadd/<base64-json>", "kwargs": {}}
     ]

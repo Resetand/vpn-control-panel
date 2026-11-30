@@ -7,14 +7,14 @@ from collections.abc import Iterator
 import httpx
 import pytest
 
+from storage import node_id
 from vpn_control_plane.data import NodeRecord
-from vpn_control_plane.provisioning import client_email
 from vpn_control_plane.xui import XuiApiError, XuiClientInfo, XuiNodeClient, XuiNodeEndpoint, decode_subscription_lines
 
 
 def node(**overrides: object) -> NodeRecord:
     values: dict[str, object] = {
-        "id": 1,
+        "id": node_id(1),
         "host": "panel.example.test",
         "port": 2053,
         "basePath": "secret-panel",
@@ -93,7 +93,7 @@ async def test_list_inbounds_logs_in_and_parses_json_string_fields() -> None:
         inbounds = await XuiNodeClient(node(), http_client=http_client).list_inbounds()
 
     assert paths == ["/secret-panel/panel/api/inbounds/list"]
-    assert inbounds[0].settings == {"clients": [{"email": client_email("123")}]}
+    assert inbounds[0].settings == {"clients": [{"email": "123"}]}
     assert inbounds[0].stream_settings == {"network": "tcp"}
 
 
@@ -199,7 +199,7 @@ async def test_server_backup_download_raises_on_http_error() -> None:
 
 @pytest.mark.asyncio
 async def test_get_client_returns_client_info_with_inbound_ids() -> None:
-    email = client_email("123")
+    email = "123"
     client_obj = {"email": email, "uuid": "some-uuid", "subId": "abc", "flow": "xtls-rprx-vision"}
     requests: list[httpx.Request] = []
 
@@ -235,7 +235,7 @@ async def test_add_client_posts_json_payload_with_inbound_ids() -> None:
         requests.append(request)
         return json_response({"success": True, "msg": "ok"})
 
-    client_payload = {"email": client_email("123"), "flow": "xtls-rprx-vision", "subId": "abc"}
+    client_payload = {"email": "123", "flow": "xtls-rprx-vision", "subId": "abc"}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         await XuiNodeClient(node(), http_client=http_client).add_client(client_payload, [1, 2])
 
@@ -275,7 +275,7 @@ async def test_attach_client_posts_inbound_ids_to_email_route() -> None:
 async def test_list_clients_parses_flat_rows_stripping_inbound_ids_and_traffic() -> None:
     rows = [
         {
-            "email": client_email("123"),
+            "email": "123",
             "subId": "abc",
             "comment": "Alice",
             "tgId": 123,
@@ -297,7 +297,7 @@ async def test_list_clients_parses_flat_rows_stripping_inbound_ids_and_traffic()
     assert requests[0].url.path == "/secret-panel/panel/api/clients/list"
     assert len(clients) == 1
     assert clients[0].inbound_ids == [1, 3]
-    assert clients[0].client == {"email": client_email("123"), "subId": "abc", "comment": "Alice", "tgId": 123}
+    assert clients[0].client == {"email": "123", "subId": "abc", "comment": "Alice", "tgId": 123}
 
 
 @pytest.mark.asyncio
@@ -318,7 +318,7 @@ async def test_update_client_posts_raw_client_body_to_email_route() -> None:
         requests.append(request)
         return json_response({"success": True})
 
-    email = client_email("123")
+    email = "123"
     client_payload = {"email": email, "subId": "new", "comment": "Updated", "tgId": 123}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         await XuiNodeClient(node(), http_client=http_client).update_client(email, client_payload)
@@ -340,7 +340,7 @@ async def test_update_client_maps_uuid_to_id_and_drops_read_only_fields() -> Non
     # plus denormalized inboundIds/traffic the update endpoint must not receive.
     row = {
         "id": 4,
-        "email": client_email("123"),
+        "email": "123",
         "uuid": "d92334e7-7f6a-4bd0-b46c-dcdf46b3cffa",
         "subId": "abc",
         "comment": "Alice",
@@ -349,7 +349,7 @@ async def test_update_client_maps_uuid_to_id_and_drops_read_only_fields() -> Non
         "traffic": {"up": 1, "down": 2},
     }
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        await XuiNodeClient(node(), http_client=http_client).update_client(client_email("123"), row)
+        await XuiNodeClient(node(), http_client=http_client).update_client("123", row)
 
     body = json.loads(requests[0].content)
     assert body["id"] == "d92334e7-7f6a-4bd0-b46c-dcdf46b3cffa"
@@ -367,10 +367,10 @@ async def test_update_client_splits_allowed_ips_string_into_list() -> None:
 
     # 3x-ui 3.7 reads allowedIPs back as a string but rejects anything but a list on write.
     rows = [
-        ({"email": client_email("1"), "allowedIPs": ""}, []),
-        ({"email": client_email("2"), "allowedIPs": "10.0.0.0/8, 192.168.0.0/16"}, ["10.0.0.0/8", "192.168.0.0/16"]),
-        ({"email": client_email("3"), "allowedIPs": "10.0.0.0/8\n192.168.0.0/16"}, ["10.0.0.0/8", "192.168.0.0/16"]),
-        ({"email": client_email("4"), "allowedIPs": ["10.0.0.0/8"]}, ["10.0.0.0/8"]),
+        ({"email": "1", "allowedIPs": ""}, []),
+        ({"email": "2", "allowedIPs": "10.0.0.0/8, 192.168.0.0/16"}, ["10.0.0.0/8", "192.168.0.0/16"]),
+        ({"email": "3", "allowedIPs": "10.0.0.0/8\n192.168.0.0/16"}, ["10.0.0.0/8", "192.168.0.0/16"]),
+        ({"email": "4", "allowedIPs": ["10.0.0.0/8"]}, ["10.0.0.0/8"]),
     ]
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         for row, _ in rows:
@@ -392,7 +392,7 @@ async def test_update_client_raises_on_failure() -> None:
 
 @pytest.mark.asyncio
 async def test_get_client_links_returns_link_list() -> None:
-    email = client_email("123")
+    email = "123"
     links = ["vless://uuid@host:443?type=tcp#Remark", "trojan://pwd@host:443?type=tcp#Two"]
     requests: list[httpx.Request] = []
 
@@ -420,7 +420,7 @@ async def test_get_client_links_returns_empty_list_when_not_found() -> None:
 
 @pytest.mark.asyncio
 async def test_get_client_traffic_returns_traffic_object() -> None:
-    email = client_email("123")
+    email = "123"
     traffic = {"email": email, "up": 1000, "down": 2000, "total": 0, "expiryTime": 0}
 
     def handler(_request: httpx.Request) -> httpx.Response:

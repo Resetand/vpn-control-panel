@@ -53,12 +53,12 @@ import type {
   State,
 } from "./api";
 import { ApplicationReport, SaveDraftDialog } from "./changes";
-import { changeKey, showPendingAdditions, useDraftPreview } from "./draft";
+import { changeKey, entityChangeKey, showPendingAdditions, useDraftPreview } from "./draft";
 import type { Draft, DraftItem } from "./draft";
 import { ClientPage, ClientsPage } from "./clients";
 import { SettingsPage } from "./settings";
-import { HistoryPage } from "./history";
-import { inboundOptions, subscriptionTypeLabels } from "./common";
+import { HistoryPage, historyFilter } from "./history";
+import { entityNames, subscriptionProfileLabels } from "./common";
 
 const CatalogPage = lazy(() =>
   import("./catalog").then((module) => ({ default: module.CatalogPage })),
@@ -66,20 +66,18 @@ const CatalogPage = lazy(() =>
 
 const sections = [
   { to: "/clients", label: "Клиенты", icon: UsersRound },
-  { to: "/subscription", label: "Подписки", icon: Settings2 },
+  { to: "/subscription", label: "Профили подписок", icon: Settings2 },
   { to: "/catalog", label: "Каталог", icon: Layers3 },
   { to: "/history", label: "История", icon: HistoryIcon },
 ];
 
-function stateRequest(pathname: string, search: string) {
+function stateRequest(pathname: string, search: string, draft?: Draft) {
   const params = new URLSearchParams();
   if (matchPath("/history", pathname)) {
     params.set("screen", "history");
-    const filters = new URLSearchParams(search);
-    const clientId = filters.get("clientId");
-    const tag = filters.get("tag");
+    const { clientId, inboundId } = historyFilter(new URLSearchParams(search));
     if (clientId) params.set("clientId", clientId);
-    else if (tag) params.set("tag", tag);
+    if (inboundId) params.set("inboundId", inboundId);
   } else if (matchPath("/catalog", pathname)) {
     params.set("screen", "catalog");
   } else if (matchPath("/subscription", pathname)) {
@@ -89,7 +87,10 @@ function stateRequest(pathname: string, search: string) {
   } else {
     const clientId = matchRoutes([{ path: "/clients/:id" }], pathname)?.[0].params.id;
     params.set("screen", clientId === undefined ? "clients" : "client");
-    if (clientId !== undefined) params.set("clientId", clientId);
+    if (clientId !== undefined) {
+      const change = draft?.items[entityChangeKey("client", clientId)]?.change;
+      if (change?.kind !== "create-client") params.set("clientId", clientId);
+    }
   }
   return `/state?${params}`;
 }
@@ -253,12 +254,12 @@ function Console({
   const [recentApplication, setRecentApplication] = useState<Application>();
   const [providerReport, setProviderReport] = useState<{
     result: Application;
-    name: string;
+    feedId: string;
   }>();
   const [logoutAll, setLogoutAll] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const location = useLocation();
-  const statePath = stateRequest(location.pathname, location.search);
+  const statePath = stateRequest(location.pathname, location.search, draft);
   const currentStatePath = useRef(statePath);
   const live = loaded?.path === statePath ? loaded.state : undefined;
   useLayoutEffect(() => {
@@ -422,11 +423,13 @@ function Console({
     }
   }
 
-  async function refreshProvider(name: string) {
-    const result = await requestAdmin<Application>("/apply", {
-      provider: name,
-    });
-    setProviderReport({ result, name });
+  async function refreshProvider(feedId: string) {
+    const result = await requestAdmin<Application>(
+      `/feeds/${encodeURIComponent(feedId)}/refresh`,
+      {},
+    );
+    setProviderReport({ result, feedId });
+    validation.retry();
     await refresh();
     window.scrollTo(0, 0);
   }
@@ -556,8 +559,7 @@ function Console({
                 recentApplication?.revision === application.revision)) && (
               <ApplicationReport
                 {...application}
-                request={requestAdmin}
-                update={showResult}
+                onRetry={async () => showResult(await requestAdmin<Application>("/apply", {}))}
                 dismiss={
                   application.status === "complete"
                     ? () => setRecentApplication(undefined)
@@ -567,16 +569,12 @@ function Console({
             )}
           {providerReport && (
             <ApplicationReport
-              key={providerReport.name}
+              key={providerReport.feedId}
               revision={providerReport.result.revision}
               {...applicationFromResponse(providerReport.result)}
-              provider={providerReport.name}
-              request={requestAdmin}
+              provider
               dismiss={() => setProviderReport(undefined)}
-              update={async (result) => {
-                setProviderReport({ result, name: providerReport.name });
-                await refresh();
-              }}
+              onRetry={() => refreshProvider(providerReport.feedId)}
             />
           )}
           {state && live ? (
@@ -693,14 +691,12 @@ function Console({
           error={commitError}
           names={{
             ...validation.preview.previousNames,
-            ...Object.fromEntries(
-              [...inboundOptions(live.config), ...inboundOptions(state.config)]
-                .map((option) => [option.value, option.name]),
-            ),
+            ...entityNames(live.config),
+            ...entityNames(state.config),
           }}
           previousTypeLabels={
             validation.preview.previousTypeLabels ??
-            subscriptionTypeLabels(live.config.subscriptionTypes)
+            subscriptionProfileLabels(live.config.subscriptionTypes)
           }
           close={() => {
             setCommitOpen(false);

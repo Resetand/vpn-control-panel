@@ -1,18 +1,26 @@
+import base64
 import json
 import os
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
-from vpn_control_plane.data import ControlPlaneStore, ExternalSubscriptionRecord
+from storage import client_id, inbound_id, node_id, profile_id
+from vpn_control_plane.data import ControlPlaneStore, ExternalSubscriptionRecord, relational
+from vpn_control_plane.data.legacy_identity import legacy_entity_id
 from vpn_control_plane.data.migrate import MigrationError, migrate_data, restore_legacy_configuration
 from vpn_control_plane.data.tokens import public_subscription_token
-from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore, source_definition
+from vpn_control_plane.external_subscriptions.cache import (
+    ResolvedExternalInbound,
+    ResolvedInboundsStore,
+    source_definition,
+)
 
 KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
@@ -59,8 +67,9 @@ def test_numbered_history_preserves_metadata_application_and_legacy_defaults(tmp
     assert client.sub_id is None
     assert client.effective_sub_id == "123"
     assert client.telegram_id == "123"
-    assert client.subscription_inbounds == {"abroad": []}
-    assert state.subscription_types["abroad"].profile_title == "Historical (Abroad)"
+    assert client.subscription_inbounds == {profile_id("abroad"): []}
+    assert state.subscription_types[profile_id("abroad")].profile_title == "Historical (Abroad)"
+    assert state.nodes[0].id == node_id(1)
     assert state.nodes[0].api_token == "synthetic-secret-node"
     assert b"synthetic-secret-node" not in destination.read_bytes()
 
@@ -136,7 +145,8 @@ def test_legacy_history_preserves_panel_id_without_binding_an_unmatched_telegram
     subscription = store.subscription(panel_id, "default")
     assert subscription is not None
     _, client = subscription
-    assert client.id == panel_id
+    assert client.id == client_id(panel_id)
+    assert client.xui_email == panel_id
     assert client.telegram_id is None
 
 
@@ -181,7 +191,8 @@ def test_migration_preserves_public_token_salt_and_service_credentials(tmp_path:
     for token in ("primary-fixture", "legacy-fixture", public):
         selection = store.subscription(token, "default")
         assert selection is not None
-        assert selection[1].id == "client"
+        assert selection[1].id == client_id("client")
+        assert selection[1].xui_email == "client"
     assert store.telegram_token() == environment["VPN_TELEGRAM_BOT_TOKEN"]
     assert store.authorize_backup(environment["BACKUP_HTTP_TOKEN"])
     encoded = database.read_bytes()
@@ -192,7 +203,8 @@ def test_import_keeps_fingerprinted_cache_available_offline(tmp_path: Path) -> N
     source = tmp_path / "data.json"
     feed = {"name": "test", "url": "https://feed.example/synthetic-secret-url", "updateInterval": 60}
     write_json(source, {"externalSubscriptions": [feed]})
-    projected_feed = ExternalSubscriptionRecord.model_validate(feed)
+    feed_id = legacy_entity_id("subscription_feed", "test")
+    projected_feed = ExternalSubscriptionRecord.model_validate({**feed, "id": feed_id})
     cached_uri = "vless://synthetic-secret-cached"
     write_json(
         source.with_name("external_subscriptions.resolved.json"),
@@ -212,7 +224,7 @@ def test_import_keeps_fingerprinted_cache_available_offline(tmp_path: Path) -> N
 
     migrate_data(source, destination, key=KEY, environment={})
 
-    [entry] = ResolvedInboundsStore(ControlPlaneStore(destination, key=KEY)).load([projected_feed])["test"]
+    [entry] = ResolvedInboundsStore(ControlPlaneStore(destination, key=KEY)).load([projected_feed])[feed_id]
     assert entry.uri == cached_uri
     assert b"synthetic-secret-cached" not in destination.read_bytes()
 
@@ -225,7 +237,9 @@ def test_feed_rename_in_history_preserves_cache_identity_across_restore(tmp_path
     new = {**old, "name": "after"}
     write_json(history / "1.json", {**revision_metadata(1), "raw": {"externalSubscriptions": [old]}})
     write_json(source, {"externalSubscriptions": [new]})
-    fingerprint = sha256(source_definition(ExternalSubscriptionRecord.model_validate(new)).encode()).hexdigest()
+    feed_id = legacy_entity_id("subscription_feed", "before")
+    projected_feed = ExternalSubscriptionRecord.model_validate({**new, "id": feed_id})
+    fingerprint = sha256(source_definition(projected_feed).encode()).hexdigest()
     entry = {"slug": "item", "label": "Item", "uri": "vless://fixture", "updatedAt": "2026-10-20T15:00:00+00:00"}
     write_json(
         source.with_name("external_subscriptions.resolved.json"),
@@ -239,7 +253,8 @@ def test_feed_rename_in_history_preserves_cache_identity_across_restore(tmp_path
 
     store.commit(revision.raw, expected_revision=2, actor="Owner", description="Restore", restored_from=1)
 
-    assert list(ResolvedInboundsStore(store).load(store.load_feeds())) == ["before"]
+    assert store.load_feeds()[0].name == "before"
+    assert list(ResolvedInboundsStore(store).load(store.load_feeds())) == [feed_id]
 
 
 def test_migration_keeps_renamed_feed_identity_when_its_old_name_reappears(tmp_path: Path) -> None:
@@ -269,7 +284,7 @@ def test_migration_keeps_renamed_feed_identity_when_its_old_name_reappears(tmp_p
     assert (restored.subscription.name, restored.id) == ("before", ids["after"])
 
 
-def test_identity_reused_after_deletion_is_reported_when_its_source_changed(tmp_path: Path) -> None:
+def test_identity_recreated_after_deletion_starts_new_history(tmp_path: Path) -> None:
     source = tmp_path / "data.json"
     history = tmp_path / ".data.json.history"
     history.mkdir()
@@ -280,10 +295,14 @@ def test_identity_reused_after_deletion_is_reported_when_its_source_changed(tmp_
     write_json(source, {"externalSubscriptions": [new]})
     database = tmp_path / "state.db"
 
-    with pytest.raises(MigrationError, match="revision 3: .*reused"):
-        migrate_data(source, database, key=KEY, environment={})
+    migrate_data(source, database, key=KEY, environment={})
 
-    assert not database.exists()
+    store = ControlPlaneStore(database, key=KEY)
+    original = store.read_revision(1)
+    assert original is not None
+    [recreated] = store.load_feeds()
+    assert recreated.id != original.raw["externalSubscriptions"][0]["id"]
+    assert [revision.id for revision in store.list_revisions(record=("provider", recreated.id))] == [3]
 
 
 @pytest.mark.parametrize("pending_is_current", [True, False])
@@ -306,7 +325,7 @@ def test_pending_old_revision_only_keeps_metadata_when_it_was_published(
     assert report.revision == 2
     store = ControlPlaneStore(destination, key=KEY)
     assert store.snapshot().revision.actor == ("Owner" if pending_is_current else "Внешнее изменение")
-    assert store.load_state().subscription_types["default"].announce == announcement
+    assert store.load_state().subscription_types[profile_id("default")].announce == announcement
     assert pending.read_bytes() == original
 
 
@@ -353,7 +372,8 @@ def test_unversioned_cache_import_needs_matching_literal_config_and_timestamps(t
     migrate_data(source, destination, key=KEY, environment={"TEST_FEED_URL": "https://c.test/feed"})
 
     store = ControlPlaneStore(destination, key=KEY)
-    assert list(ResolvedInboundsStore(store).load(store.load_feeds())) == ["current"]
+    expected_feed_id = legacy_entity_id("subscription_feed", "current")
+    assert list(ResolvedInboundsStore(store).load(store.load_feeds())) == [expected_feed_id]
     assert "version" not in json.loads(cache.read_bytes())
 
 
@@ -418,3 +438,151 @@ def test_concurrent_cli_imports_install_one_complete_database(tmp_path: Path) ->
             outcomes.append(output.split(".", maxsplit=1)[0])
     assert sorted(outcomes) == ["Database already installed", "Imported"]
     assert ControlPlaneStore(destination, key=KEY).snapshot().revision.id == 1
+
+
+def test_existing_sqlite_backup_upgrade_preserves_ids_tokens_cache_and_revision_history(tmp_path: Path) -> None:
+    source = tmp_path / "data.json"
+    history = tmp_path / ".data.json.history"
+    history.mkdir()
+    raw = {
+        "nodes": [{"id": 17, "host": "node.test", "port": 443, "apiToken": "fixture-credential"}],
+        "clients": [{"id": "123", "comment": "First"}],
+        "externalSubscriptions": [{"name": "provider", "url": "https://feed.test", "updateInterval": 60}],
+        "externalInbounds": [{"tag": "feed", "label": "Feed", "uri": "@provider:~edge"}],
+        "defaultClientInboundTags": ["feed"],
+    }
+    write_json(history / "1.json", {**revision_metadata(1), "raw": raw})
+    write_json(source, {**raw, "clients": [{"id": "123", "comment": "Updated"}]})
+    database = tmp_path / "state.db"
+    salt = "fixture-public-salt"
+    migrate_data(source, database, key=KEY, environment={"VPN_SUBSCRIPTION_TOKEN_SALT": salt})
+    store = ControlPlaneStore(database, key=KEY)
+    cache = ResolvedInboundsStore(store)
+    [feed] = cache.sources()
+    instant = datetime(2026, 10, 20, tzinfo=UTC)
+    entry = ResolvedExternalInbound(slug="edge", label="Edge", uri="vless://fixture", updatedAt=instant.isoformat())
+    assert cache.save(feed, [entry], refreshed_at=instant)
+    backup = tmp_path / "v1-backup.db"
+    store.online_backup(backup)
+    _sqlite_v1_fixture(backup, store)
+
+    restored = ControlPlaneStore(backup, key=KEY)
+    restored.verify_ready()
+    restored.verify_backup()
+
+    assert restored.snapshot() == store.snapshot()
+    historical = restored.read_revision(1)
+    assert historical == store.read_revision(1)
+    assert [revision.id for revision in restored.list_revisions(record=("client", client_id("123")))] == [2, 1]
+    assert ResolvedInboundsStore(restored).load(restored.load_feeds()) == {feed.id: [entry]}
+    for token in ("123", public_subscription_token("123", salt)):
+        selected = restored.subscription(token, "default")
+        assert selected is not None
+        view, client = selected
+        assert client.id == client_id("123")
+        assert client.sub_id is None
+        assert view.subscription_types[profile_id("default")].inbound_ids == [inbound_id("feed")]
+    assert historical is not None
+    restored.commit(historical.raw, expected_revision=2, actor="Owner", description="Restore", restored_from=1)
+    assert restored.load_state().clients[0].comment == "First"
+
+
+def _sqlite_v1_fixture(path: Path, store: ControlPlaneStore) -> None:
+    """Add the old schema fields and represent its implicit email token in snapshots."""
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA user_version=1")
+        db.execute("ALTER TABLE node ADD COLUMN public_id INTEGER NOT NULL DEFAULT 17")
+        db.execute("ALTER TABLE inbound ADD COLUMN tag TEXT NOT NULL DEFAULT 'feed'")
+        db.execute("UPDATE client_subscription_key SET legacy_ciphertext=NULL")
+        db.execute("DELETE FROM config_revision_change")
+        db.execute(
+            "INSERT INTO config_revision_change VALUES('client', ?, 1)",
+            (store.cipher.fingerprint("123"),),
+        )
+        for revision, snapshot in db.execute("SELECT id,snapshot_ciphertext FROM config_revision"):
+            rows: relational.SnapshotRows = json.loads(store.cipher.decrypt(snapshot))
+            [node] = rows["node"]
+            [inbound] = rows["inbound"]
+            node["public_id"] = 17
+            inbound["tag"] = "feed"
+            for key in rows["client_subscription_key"]:
+                if key["fingerprint"] == base64.b64encode(store.cipher.fingerprint("123")).decode("ascii"):
+                    key["legacy_ciphertext"] = None
+            db.execute(
+                "UPDATE config_revision SET snapshot_format=1, snapshot_ciphertext=? WHERE id=?",
+                (store.cipher.encrypt(json.dumps(rows)), revision),
+            )
+
+
+def test_standalone_json_restore_keeps_imported_entities_added_after_revision_one(tmp_path: Path) -> None:
+    source = tmp_path / "data.json"
+    history = tmp_path / ".data.json.history"
+    history.mkdir()
+    write_json(history / "1.json", {**revision_metadata(1), "raw": {}})
+    raw = {
+        "nodes": [
+            {
+                "id": 123,
+                "host": "node.test",
+                "port": 443,
+                "apiToken": "fixture-credential",
+                "inbounds": [{"tag": "panel", "label": "Panel", "xuiInboundId": 1}],
+            }
+        ],
+        "clients": [{"id": "101", "subId": "fixture-token", "subscriptionInbounds": {"personal": ["edge", "panel"]}}],
+        "externalSubscriptions": [{"name": "provider", "url": "https://feed.test", "updateInterval": 60}],
+        "externalInbounds": [{"tag": "edge", "label": "Feed entry", "uri": "@provider:edge"}],
+        "subscriptionTypes": {
+            "default": {"label": "Default", "inboundTags": ["panel"]},
+            "abroad": {"label": "Abroad", "inboundTags": []},
+            "personal": {"label": "Personal", "inboundTags": ["edge"]},
+        },
+    }
+    write_json(source, raw)
+    database = tmp_path / "state.db"
+    migrate_data(source, database, key=KEY, environment={})
+    store = ControlPlaneStore(database, key=KEY)
+    original = store.snapshot()
+    cache = ResolvedInboundsStore(store)
+    [feed] = cache.sources()
+    instant = datetime(2026, 10, 20, tzinfo=UTC)
+    entry = ResolvedExternalInbound(slug="edge", label="Edge", uri="vless://fixture", updatedAt=instant.isoformat())
+    assert cache.save(feed, [entry], refreshed_at=instant)
+
+    assert restore_legacy_configuration(store, raw, environment={}) == original.revision
+
+    moved = store.load_state()
+    moved.nodes[0].host = "another.test"
+    moved.nodes[0].inbounds[0].label = "Renamed panel inbound"
+    moved.external_inbounds[0].label = "Renamed external inbound"
+    moved.external_subscriptions[0].name = "renamed-provider"
+    moved.clients[0].xui_email = "renamed-email"
+    personal_id = moved.subscription_id("personal")
+    assert personal_id is not None
+    moved.subscription_types[personal_id].code = "renamed-profile"
+    store.commit(
+        moved.model_dump(by_alias=True), expected_revision=original.revision.id, actor="Owner", description="Rename"
+    )
+
+    restored = restore_legacy_configuration(store, raw, environment={})
+
+    assert store.snapshot().raw == original.raw
+    assert restored.id == 4
+    assert restore_legacy_configuration(store, raw, environment={}) == restored
+    assert cache.load(store.load_feeds()) == {feed.id: [entry]}
+    assert [revision.id for revision in store.list_revisions(record=("client", moved.clients[0].id))] == [4, 3, 2]
+
+
+def test_standalone_json_restore_rejects_multiple_possible_nodes(tmp_path: Path) -> None:
+    source = tmp_path / "data.json"
+    database = tmp_path / "state.db"
+    node = {"host": "panel.test", "port": 443, "apiToken": "fixture-credential"}
+    write_json(source, {"nodes": [{**node, "id": 1}, {**node, "id": 2}]})
+    migrate_data(source, database, key=KEY, environment={})
+    store = ControlPlaneStore(database, key=KEY)
+    original = store.snapshot()
+
+    with pytest.raises(MigrationError, match="ambiguous node identity"):
+        restore_legacy_configuration(store, {"nodes": [{**node, "id": 3}]}, environment={})
+
+    assert store.snapshot() == original

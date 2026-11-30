@@ -11,6 +11,7 @@ from typing import Any, cast
 import pytest
 from dotenv import dotenv_values
 
+from storage import node_id, profile_id
 from vpn_control_plane.backup import BACKUP_DATA_FILE_NAME, SecretsBackupError, build_full_backup
 from vpn_control_plane.backup.secrets import ssh_public_key_fingerprint
 from vpn_control_plane.config import Settings
@@ -20,9 +21,9 @@ NOW = datetime(2026, 11, 13, 0, 10, tzinfo=UTC)
 ROOT = "vpn-backup-20261113-0010"
 
 
-def node(node_id: int, host: str) -> NodeRecord:
+def node(number: int, host: str) -> NodeRecord:
     return NodeRecord.model_validate(
-        {"id": node_id, "host": host, "port": 2053, "basePath": "panel", "apiToken": "token"}
+        {"id": node_id(number), "host": host, "port": 2053, "basePath": "panel", "apiToken": "token"}
     )
 
 
@@ -69,7 +70,9 @@ def run_decrypt(root: Path, home: Path, *args: str) -> subprocess.CompletedProce
 def configuration(node_record: NodeRecord, *, announce: str | None = None) -> dict:
     return {
         "nodes": [node_record.model_dump(by_alias=True)],
-        "subscriptionTypes": {"default": {"label": "Основная", "inboundTags": [], "announce": announce}},
+        "subscriptionTypes": {
+            profile_id("default"): {"code": "default", "label": "Основная", "inboundIds": [], "announce": announce}
+        },
     }
 
 
@@ -145,7 +148,7 @@ async def test_full_backup_has_uniform_parts_and_decrypts_with_the_key_found_in_
     manifest = (root / "control-plane" / "manifest.txt").read_text(encoding="utf-8")
     assert f"recipient_fingerprint={ssh_public_key_fingerprint(public_key)}\n" in manifest
     assert "recipient_comment=backup@test\n" in manifest
-    assert "nodes=eu.example.test-1\n" in manifest
+    assert f"nodes=eu.example.test-{node_id(1)}\n" in manifest
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "`control-plane/`, snapshot 2026-11-13 00:10 UTC" in readme
     assert "`monitoring/`, snapshot 2026-11-12 23:04 UTC" in readme
@@ -160,8 +163,10 @@ async def test_full_backup_has_uniform_parts_and_decrypts_with_the_key_found_in_
     recovered = ControlPlaneStore(state / BACKUP_DATA_FILE_NAME, key=recovered_env["VPN_STORAGE_KEY"])
     assert recovered.snapshot() == ControlPlaneStore(control_plane_files["data"]).snapshot()
     assert (state / ".env").stat().st_mode & 0o777 == 0o600
-    assert (state / "nodes" / "eu.example.test-1-x-ui.db").read_bytes() == b"db-1"
-    assert (state / "nodes" / "eu.example.test-1-xray-config.json").read_bytes() == b"config-1"
+    assert (state / "nodes" / f"eu.example.test-{node_id(1)}-x-ui.db").read_bytes() == f"db-{node_id(1)}".encode()
+    assert (
+        state / "nodes" / f"eu.example.test-{node_id(1)}-xray-config.json"
+    ).read_bytes() == f"config-{node_id(1)}".encode()
     assert (root / "monitoring" / "state" / "grafana.db").read_bytes() == b"grafana"
 
 
@@ -196,8 +201,8 @@ async def test_encrypted_backup_restores_configuration_captured_before_node_down
 
     assert restored.returncode == 0, restored.stderr
     state = root / "control-plane" / "state"
-    assert "nodes=eu.example.test-1\n" in (root / "control-plane" / "manifest.txt").read_text()
-    assert [file.name for file in (state / "nodes").glob("*-x-ui.db")] == ["eu.example.test-1-x-ui.db"]
+    assert f"nodes=eu.example.test-{node_id(1)}\n" in (root / "control-plane" / "manifest.txt").read_text()
+    assert [file.name for file in (state / "nodes").glob("*-x-ui.db")] == [f"eu.example.test-{node_id(1)}-x-ui.db"]
     assert not (state / "admin-sessions.sqlite3").exists()
     assert store.load_nodes()[0].host == "new.example.test"
 

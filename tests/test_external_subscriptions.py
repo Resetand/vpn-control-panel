@@ -8,12 +8,14 @@ from typing import Any
 
 import pytest
 
+from storage import inbound_id
 from vpn_control_plane.data import (
     ControlPlaneStore,
+    ExternalInboundRecord,
     ExternalSubscriptionRecord,
-    parse_external_subscription_ref,
 )
 from vpn_control_plane.data.legacy import MigrationError, normalize_legacy_configuration
+from vpn_control_plane.data.legacy_identity import legacy_entity_id
 from vpn_control_plane.external_subscriptions import (
     ExternalSubscriptionService,
     ResolvedExternalInbound,
@@ -54,10 +56,10 @@ async def test_successful_empty_feed_replaces_old_entries_and_respects_interval(
 
     service = ExternalSubscriptionService(store, fetcher=fetch)
     first = await service.refresh_all()
-    assert first["blanc"]
-    assert await service.refresh_all() == {"blanc": []}
+    assert first[FEED]
+    assert await service.refresh_all() == {FEED: []}
     await service.refresh_due()
-    assert ResolvedInboundsStore(store).load(store.load_feeds()) == {"blanc": []}
+    assert ResolvedInboundsStore(store).load(store.load_feeds()) == {FEED: []}
 
 
 @pytest.mark.asyncio
@@ -81,7 +83,7 @@ async def test_late_refresh_cannot_replace_newer_success(tmp_path: Path) -> None
     await second.refresh_all()
     earlier_released.set()
 
-    [entry] = (await pending)["blanc"]
+    [entry] = (await pending)[FEED]
     assert entry.uri == "vless://later"
 
 
@@ -135,27 +137,26 @@ def test_assign_slugs_is_deterministic_with_collision_suffixes() -> None:
 # --------------------------------------------------------------------------- reference parsing / resolution
 
 
-def test_parse_reference_variants() -> None:
-    assert parse_external_subscription_ref("vless://literal") is None
-
-    exact = parse_external_subscription_ref("@blanc:стокгольм-швеция-extra")
-    assert (
-        exact is not None and exact.name == "blanc" and exact.query == "стокгольм-швеция-extra" and not exact.is_regex
-    )
-
-    regex = parse_external_subscription_ref("@blanc:~литва")
-    assert regex is not None and regex.is_regex and regex.query == "литва"
-
-
 @pytest.mark.parametrize("bad", ["@blanc", "@blanc:", "@:slug", "@blanc:~"])
-def test_parse_reference_rejects_malformed(bad: str) -> None:
-    with pytest.raises(ValueError):
-        parse_external_subscription_ref(bad)
+def test_import_rejects_malformed_reference(bad: str) -> None:
+    with pytest.raises(MigrationError):
+        normalize_legacy_configuration(
+            _state(
+                external_inbounds=[{"tag": "one", "label": "One", "uri": bad}], subscriptions=[_blanc()], client_tags=[]
+            )
+        )
+
+
+FEED = legacy_entity_id("subscription_feed", "blanc")
+
+
+def external(**source: Any) -> ExternalInboundRecord:
+    return ExternalInboundRecord.model_validate({"id": inbound_id("test"), "label": "Test", **source})
 
 
 def _resolved() -> dict[str, list[ResolvedExternalInbound]]:
     return {
-        "blanc": [
+        FEED: [
             ResolvedExternalInbound(
                 slug="вильнюс-литва-extra", label="🇱🇹 Вильнюс, Литва", uri="vless://lt", updated_at="t"
             ),
@@ -165,16 +166,25 @@ def _resolved() -> dict[str, list[ResolvedExternalInbound]]:
 
 
 def test_resolve_reference_literal_passthrough() -> None:
-    assert resolve_reference("wireguard://x#WG", {}) == "wireguard://x#WG"
+    assert resolve_reference(external(uri="wireguard://x#WG"), {}) == "wireguard://x#WG"
 
 
 def test_resolve_reference_exact_and_regex_and_missing() -> None:
     resolved = _resolved()
-    assert resolve_reference("@blanc:вильнюс-литва-extra", resolved) == "vless://lt"
-    assert resolve_reference("@blanc:~литва", resolved) == "vless://lt"
-    assert resolve_reference("@blanc:does-not-exist", resolved) is None
-    assert resolve_reference("@blanc:~непонятно", resolved) is None
-    assert resolve_reference("@unknown:~x", resolved) is None
+    assert (
+        resolve_reference(external(feedId=FEED, selectorKind="slug", selector="вильнюс-литва-extra"), resolved)
+        == "vless://lt"
+    )
+    assert resolve_reference(external(feedId=FEED, selectorKind="regex", selector="литва"), resolved) == "vless://lt"
+    assert resolve_reference(external(feedId=FEED, selectorKind="slug", selector="does-not-exist"), resolved) is None
+    assert resolve_reference(external(feedId=FEED, selectorKind="regex", selector="непонятно"), resolved) is None
+    assert (
+        resolve_reference(
+            external(feedId=legacy_entity_id("subscription_feed", "unknown"), selectorKind="regex", selector="x"),
+            resolved,
+        )
+        is None
+    )
 
 
 # --------------------------------------------------------------------------- resolved-inbounds storage
@@ -187,11 +197,11 @@ def test_untouched_feed_has_no_cache(tmp_path: Path) -> None:
 
 def test_store_roundtrip(tmp_path: Path) -> None:
     store = _store(tmp_path, {"externalSubscriptions": [_blanc()]})
-    _cache_save(store, _resolved()["blanc"])
+    _cache_save(store, _resolved()[FEED])
 
     reloaded = ResolvedInboundsStore(ControlPlaneStore(store.data_file)).load(store.load_feeds())
-    assert reloaded["blanc"][0].slug == "вильнюс-литва-extra"
-    assert reloaded["blanc"][0].updated_at == _resolved()["blanc"][0].updated_at
+    assert reloaded[FEED][0].slug == "вильнюс-литва-extra"
+    assert reloaded[FEED][0].updated_at == _resolved()[FEED][0].updated_at
     assert b"vless://lt" not in store.data_file.read_bytes()
 
 
@@ -224,7 +234,8 @@ def test_reference_to_known_subscription_loads_even_when_slug_absent(tmp_path: P
     )
     # The tag can be declared before its feed has been fetched.
     loaded = _store(tmp_path, state).load_state()
-    assert loaded.external_inbounds[0].uri == "@blanc:~литва"
+    entry = loaded.external_inbounds[0]
+    assert (entry.feed_id, entry.selector_kind, entry.selector) == (FEED, "regex", "литва")
 
 
 def test_reference_to_unknown_subscription_is_rejected(tmp_path: Path) -> None:
@@ -255,19 +266,19 @@ def test_duplicate_subscription_name_is_rejected(tmp_path: Path) -> None:
 
 def test_invalid_inbound_filter_regex_is_rejected() -> None:
     with pytest.raises(ValueError):
-        ExternalSubscriptionRecord.model_validate(_blanc(inboundFilter="["))
+        ExternalSubscriptionRecord.model_validate(_blanc(id=FEED, inboundFilter="["))
 
 
-def test_subscription_name_with_colon_is_rejected() -> None:
-    with pytest.raises(ValueError):
-        ExternalSubscriptionRecord.model_validate(_blanc(name="bl:anc"))
+def test_feed_name_can_contain_punctuation_without_changing_its_id() -> None:
+    feed = ExternalSubscriptionRecord.model_validate(_blanc(id=FEED, name="bl:anc"))
+    assert feed.id == FEED and feed.name == "bl:anc"
 
 
 # --------------------------------------------------------------------------- build_resolved_inbounds
 
 
 def test_build_resolved_inbounds_applies_filter_and_stamps_now() -> None:
-    subscription = ExternalSubscriptionRecord.model_validate(_blanc(inboundFilter="Литва"))
+    subscription = ExternalSubscriptionRecord.model_validate(_blanc(id=FEED, inboundFilter="Литва"))
     entries = parse_subscription_body(f"{NL_GEO}\n{FI_WL}\n")  # only NL_GEO label contains "Литва"
 
     resolved = build_resolved_inbounds(subscription, entries, now="t1")
@@ -277,7 +288,7 @@ def test_build_resolved_inbounds_applies_filter_and_stamps_now() -> None:
 
 
 def test_build_resolved_inbounds_without_filter_takes_all() -> None:
-    subscription = ExternalSubscriptionRecord.model_validate(_blanc())
+    subscription = ExternalSubscriptionRecord.model_validate(_blanc(id=FEED))
     entries = parse_subscription_body(f"{NL_GEO}\n{FI_WL}\n")
 
     assert len(build_resolved_inbounds(subscription, entries, now="t")) == 2
@@ -308,7 +319,7 @@ async def test_refresh_caches_filtered_links(tmp_path: Path) -> None:
     await service.refresh_due()
 
     resolved = ResolvedInboundsStore(store).load(store.load_feeds())
-    assert [r.slug for r in resolved["blanc"]] == ["finland-extra-whitelist-bravo"]
+    assert [r.slug for r in resolved[FEED]] == ["finland-extra-whitelist-bravo"]
 
 
 @pytest.mark.asyncio
@@ -323,7 +334,7 @@ async def test_refresh_keeps_last_known_on_fetch_failure(tmp_path: Path) -> None
     service = ExternalSubscriptionService(store, fetcher=failing)
     await service.refresh_due()
 
-    assert cache.load(store.load_feeds())["blanc"][0].uri == "vless://cached"
+    assert cache.load(store.load_feeds())[FEED][0].uri == "vless://cached"
 
 
 @pytest.mark.asyncio

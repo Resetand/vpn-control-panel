@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import zip_longest
 from pathlib import Path
+from typing import TypedDict
 
 from dotenv import dotenv_values
 
@@ -18,9 +19,10 @@ from vpn_control_plane.data.files import fsync_directory
 from vpn_control_plane.data.legacy import LegacyRevision, normalize_legacy_configuration, read_legacy_history
 from vpn_control_plane.data.legacy import MigrationError as MigrationError
 from vpn_control_plane.data.legacy_cache import import_legacy_feed_cache
-from vpn_control_plane.data.legacy_identity import LegacyIdentities
+from vpn_control_plane.data.legacy_identity import LegacyIdentities, LegacyRestoreIdentities
+from vpn_control_plane.data.models import ControlPlaneState
 from vpn_control_plane.data.revisions import ConfigurationRevision
-from vpn_control_plane.data.store import ControlPlaneStore
+from vpn_control_plane.data.store import ControlPlaneStore, RecordOrigins
 from vpn_control_plane.external_subscriptions.cache import ResolvedInboundsStore
 
 ADMIN_SESSIONS_FILE = "admin-sessions.sqlite3"
@@ -58,11 +60,12 @@ def migrate_data(
     identities = LegacyIdentities()
     for entry in legacy.revisions:
         try:
-            raw = normalize_legacy_configuration(entry.raw, env, token_salt=token_salt)
-            renames = identities.match(raw)
+            raw = normalize_legacy_configuration(
+                entry.raw, env, token_salt=token_salt, identities=identities, revision_id=entry.revision.id
+            )
         except MigrationError as exc:
             raise MigrationError(f"revision {entry.revision.id}: {exc}") from None
-        revisions.append(LegacyRevision(raw, entry.revision, entry.application, renames))
+        revisions.append(LegacyRevision(raw, entry.revision, entry.application))
 
     return _install_database(
         destination,
@@ -98,12 +101,29 @@ def restore_legacy_configuration(
     store: ControlPlaneStore, raw: RawConfiguration, *, environment: Mapping[str, str] | None = None
 ) -> ConfigurationRevision:
     env = _environment() if environment is None else environment
-    token_salt = store.token_salt if store.data_file.is_file() else env.get("VPN_SUBSCRIPTION_TOKEN_SALT")
-    normalized = normalize_legacy_configuration(raw, env, token_salt=token_salt)
-    return store.restore(normalized, **_legacy_service_credentials(env))
+    if not store.data_file.is_file():
+        normalize_legacy_configuration(raw, env, token_salt=env.get("VPN_SUBSCRIPTION_TOKEN_SALT"))
+
+    def prepare(
+        current: ControlPlaneState | None, salt: str | None, origins: RecordOrigins, revision_id: int
+    ) -> RawConfiguration:
+        return normalize_legacy_configuration(
+            raw,
+            env,
+            token_salt=salt,
+            identities=LegacyRestoreIdentities(current, origins),
+            revision_id=revision_id,
+        )
+
+    return store.restore(prepare=prepare, **_legacy_service_credentials(env))
 
 
-def _legacy_service_credentials(environment: Mapping[str, str]) -> dict[str, str | None]:
+class _LegacyServiceCredentials(TypedDict):
+    telegram_token: str | None
+    backup_token: str | None
+
+
+def _legacy_service_credentials(environment: Mapping[str, str]) -> _LegacyServiceCredentials:
     return {
         "telegram_token": environment.get("VPN_TELEGRAM_BOT_TOKEN") or None,
         "backup_token": environment.get("BACKUP_HTTP_TOKEN") or None,
@@ -129,12 +149,13 @@ def _install_database(
 
     temp_parent = None if dry_run else destination.parent
     with tempfile.TemporaryDirectory(prefix=".sqlite-import-", dir=temp_parent) as working_directory:
-        staged_path = Path(working_directory) / "control-plane.db"
+        staging = Path(working_directory)
+        staged_path = staging / "control-plane.db"
         staged_path.touch(mode=0o600)
         staged = ControlPlaneStore(staged_path, key=key, token_salt=token_salt)
         for entry in revisions:
             try:
-                staged.import_revision(entry.raw, entry.revision, application=entry.application, renames=entry.renames)
+                staged.import_revision(entry.raw, entry.revision, application=entry.application)
             except (ValueError, OverflowError, sqlite3.IntegrityError):
                 raise MigrationError(
                     f"revision {entry.revision.id}: SQLite configuration constraints rejected it"
@@ -156,7 +177,7 @@ def _install_database(
         _finalize_sqlite_file(staged_path)
 
         if destination.exists():
-            return _report_existing(destination, key, token_salt, revisions, report)
+            return _report_existing(destination, staging, key, token_salt, revisions, report)
         if legacy_source is not None:
             _copy_sessions(legacy_source.parent, destination, environment, dry_run=dry_run)
         if dry_run:
@@ -166,16 +187,31 @@ def _install_database(
         except FileExistsError:
             if destination.is_symlink():
                 raise MigrationError("destination must be a regular SQLite database") from None
-            return _report_existing(destination, key, token_salt, revisions, report)
+            return _report_existing(destination, staging, key, token_salt, revisions, report)
         fsync_directory(destination.parent)
         return report
 
 
 def _report_existing(
-    destination: Path, key: str | None, token_salt: str, revisions: list[LegacyRevision], report: MigrationReport
+    destination: Path,
+    staging: Path,
+    key: str | None,
+    token_salt: str,
+    revisions: list[LegacyRevision],
+    report: MigrationReport,
 ) -> MigrationReport:
     try:
-        store = ControlPlaneStore(destination, key=key, token_salt=token_salt)
+        # Compare an older installation using a staged upgrade, leaving it alone until service startup.
+        installed = destination
+        with closing(sqlite3.connect(destination.absolute().as_uri() + "?mode=ro", uri=True)) as source:
+            if source.execute("PRAGMA user_version").fetchone()[0] == 1:
+                installed = staging / "installed.db"
+                installed.touch(mode=0o600)
+                with closing(sqlite3.connect(installed)) as copy:
+                    source.backup(copy)
+        store = ControlPlaneStore(installed, key=key, token_salt=token_salt)
+        if installed != destination:
+            store.verify_ready()
         if revisions and (store.token_salt or "") != token_salt:
             raise MigrationError("installed database uses a different public subscription token salt")
         for entry in revisions:

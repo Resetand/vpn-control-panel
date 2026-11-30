@@ -70,7 +70,9 @@ def _restore_sqlite_backup(settings: Settings, source: BinaryIO) -> None:
             output.flush()
             os.fsync(output.fileno())
         try:
-            ControlPlaneStore.from_settings(settings, path=candidate).verify_backup()
+            restored = ControlPlaneStore.from_settings(settings, path=candidate)
+            restored.verify_ready()
+            restored.verify_backup()
         except (InvalidToken, ValueError, sqlite3.Error) as exc:
             raise ValueError("could not verify the backup with the configured storage key") from exc
         os.replace(candidate, destination)

@@ -4,7 +4,7 @@ export interface InboundFlags {
 }
 
 interface Inbound extends InboundFlags {
-  tag: string;
+  id: string;
   label: string;
 }
 
@@ -13,12 +13,18 @@ export interface NodeInbound extends Inbound {
   xuiFallbackClientEmail?: string | null;
 }
 
-export interface ExternalInbound extends Inbound {
-  uri?: string;
+export type SelectorKind = "slug" | "regex";
+
+interface FeedSelector {
+  feedId: string;
+  selectorKind: SelectorKind;
+  selector: string;
 }
 
+export type ExternalInbound = Inbound & ({ feedId?: never; uri?: string } | FeedSelector);
+
 export interface Node {
-  id: number;
+  id: string;
   host: string;
   port: number;
   basePath?: string;
@@ -29,6 +35,7 @@ export interface Node {
 }
 
 export interface Provider {
+  id: string;
   name: string;
   updateInterval: number;
   inboundFilter?: string | null;
@@ -42,6 +49,7 @@ export interface ProviderEntry {
 
 export interface Client {
   id: string;
+  xuiEmail: string;
   comment?: string;
   telegramId?: string | null;
   subscriptionInbounds?: Record<string, string[]>;
@@ -61,13 +69,14 @@ export interface Metadata {
 
 export interface SubscriptionType extends Metadata {
   label: string;
-  inboundTags: string[];
+  code: string;
+  inboundIds: string[];
 }
 
 export type SubscriptionTypes = Record<string, SubscriptionType>;
 
-export function subscriptionTypeValue<T>(values: Record<string, T> | undefined, typeId: string): T | undefined {
-  return values && Object.hasOwn(values, typeId) ? values[typeId] : undefined;
+export function profileValue<T>(values: Record<string, T> | undefined, profileId: string): T | undefined {
+  return values && Object.hasOwn(values, profileId) ? values[profileId] : undefined;
 }
 
 
@@ -92,33 +101,58 @@ export interface State extends ConfigurationView {
   application: ApplicationState;
 }
 
-export type ChangeKind =
-  | "client"
-  | "node"
-  | "inbound"
-  | "provider"
-  | "settings"
-  | "delete-client"
-  | "delete-node"
-  | "delete-inbound"
-  | "delete-provider"
-  | "restore";
-
-export interface Change {
-  kind: ChangeKind;
-  key?: string;
-  nodeId?: number;
-  data?: object;
-  replacement?: string;
-  version?: number;
-  clientId?: string;
-  requestId?: string;
+export interface ClientData {
+  comment?: string;
+  subscriptionInbounds?: Record<string, string[] | null>;
 }
 
+export type NodeData = Partial<Omit<Node, "id" | "inbounds">> & {
+  apiToken?: string;
+};
+
+export type ProviderData = Partial<Omit<Provider, "id">> & {
+  url?: string;
+};
+
+export type InboundData = Partial<Omit<Inbound, "id"> & FeedSelector> & {
+  nodeId?: string | null;
+  xuiInboundId?: number;
+  xuiFallbackClientEmail?: string | null;
+  uri?: string;
+};
+
+export interface EntityData {
+  client: ClientData;
+  node: NodeData;
+  inbound: InboundData;
+  provider: ProviderData;
+}
+
+export type Entity = keyof EntityData;
+
+export type EntityChange<K extends Entity = Entity> = {
+  [E in K]: { kind: E | `create-${E}`; id: string; data: EntityData[E] };
+}[K];
+
+export type Change =
+  | EntityChange
+  | { kind: "delete-client"; id: string }
+  | { kind: "delete-node" | "delete-inbound" | "delete-provider"; id: string; replacement?: string }
+  | { kind: "settings"; data: { subscriptionTypes: Record<string, Partial<Omit<SubscriptionType, "code">>> } }
+  | { kind: "restore"; version: number; clientId?: string };
+
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
 export interface Difference {
-  path: string;
-  before: string | null;
-  after: string | null;
+  path: string[];
+  before: JsonValue;
+  after: JsonValue;
 }
 
 export interface Preview {
@@ -161,6 +195,7 @@ export interface HistoryPageResponse {
 
 export interface HistoryDetailResponse {
   changes: Difference[];
+  names?: Record<string, string>;
   typeLabels?: Record<string, string>;
 }
 

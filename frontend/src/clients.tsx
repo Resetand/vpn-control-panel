@@ -25,9 +25,10 @@ import {
 } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useAdmin, useCreation, useDraftForm } from "./admin";
-import { errorMessage, subscriptionTypeValue } from "./api";
-import type { Change, Client, Delivery } from "./api";
+import { errorMessage, profileValue } from "./api";
+import type { Client, ClientData, Delivery, EntityChange } from "./api";
 import {
+  clientName,
   CodeTag,
   CopyLink,
   Empty,
@@ -35,22 +36,22 @@ import {
   Notice,
   OrderEditor,
   PageHeading,
-  SubscriptionTypeSelect,
-  useSubscriptionType,
+  SubscriptionProfileSelect,
+  useSubscriptionProfile,
 } from "./common";
 import { RestorePicker } from "./history";
-import { changeKey, clientDraftId } from "./draft";
+import { entityChangeKey } from "./draft";
 
 export function ClientsPage() {
   const { state, live } = useAdmin();
   const [query, setQuery] = useState("");
   const { clients, subscriptionTypes } = state.config;
   const publishedIds = new Set(live.config.clients.map(({ id }) => id));
-  const selection = useSubscriptionType(subscriptionTypes);
-  const { typeId, type, path } = selection;
+  const selection = useSubscriptionProfile(subscriptionTypes);
+  const { profileId, type, path } = selection;
   const input = query.trim().toLocaleLowerCase("ru");
   const filtered = clients.filter((client) =>
-    [client.id, client.comment, client.telegramId].some((value) =>
+    [client.xuiEmail, client.comment, client.telegramId].some((value) =>
       value?.toLocaleLowerCase("ru").includes(input),
     ),
   );
@@ -81,7 +82,7 @@ export function ClientsPage() {
             className="search-input"
           />
           <Group gap="sm">
-            <SubscriptionTypeSelect types={subscriptionTypes} {...selection} />
+            <SubscriptionProfileSelect types={subscriptionTypes} {...selection} />
             <Text size="sm" c="dimmed">
               {input
                 ? `${filtered.length} из ${clients.length}`
@@ -110,39 +111,39 @@ export function ClientsPage() {
             </Table.Thead>
             <Table.Tbody>
               {filtered.map((client) => {
-                const override = subscriptionTypeValue(client.subscriptionInbounds, typeId);
-                const tags =
-                  subscriptionTypeValue(state.effective[client.id], typeId) ??
+                const override = profileValue(client.subscriptionInbounds, profileId);
+                const inboundIds =
+                  profileValue(state.effective[client.id], profileId) ??
                   override ??
-                  type.inboundTags;
+                  type.inboundIds;
                 const href = path(`/clients/${encodeURIComponent(client.id)}`);
                 return (
                   <Table.Tr key={client.id}>
                     <Table.Td>
                       <Link to={href} className="client-name">
                         <Text fw={650} size="sm" className="break-anywhere">
-                          {client.comment || client.id}
+                          {clientName(client)}
                         </Text>
                         {!publishedIds.has(client.id) && (
                           <Badge size="xs" variant="light">
                             Черновик
                           </Badge>
                         )}
-                        {client.comment && (
+                        {client.comment && client.xuiEmail && (
                           <Text
                             size="xs"
                             c="dimmed"
                             ff="monospace"
                             className="break-anywhere"
                           >
-                            {client.id}
+                            {client.xuiEmail}
                           </Text>
                         )}
                       </Link>
                     </Table.Td>
                     <Table.Td>
                       <ConnectionSummary
-                        count={tags.length}
+                        count={inboundIds.length}
                         custom={override !== undefined}
                       />
                     </Table.Td>
@@ -150,7 +151,7 @@ export function ClientsPage() {
                       <Link
                         className="table-arrow"
                         to={href}
-                        aria-label={`Открыть ${client.comment || client.id}`}
+                        aria-label={`Открыть ${clientName(client)}`}
                       >
                         <ChevronRight size={18} />
                       </Link>
@@ -179,7 +180,7 @@ function ConnectionSummary({
         {count}
       </Badge>
       <Text size="xs" c="dimmed">
-        {custom ? "Свой набор" : "Общий набор"}
+        {custom ? "Настроен для клиента" : "Как в профиле"}
       </Text>
     </Group>
   );
@@ -191,7 +192,7 @@ export function ClientPage({ creating = false }: { creating?: boolean }) {
   const client = creating
     ? undefined
     : state.config.clients.find((item) => item.id === id);
-  const selection = useSubscriptionType(state.config.subscriptionTypes);
+  const selection = useSubscriptionProfile(state.config.subscriptionTypes);
   const [restore, setRestore] = useState(false);
   const links = client ? live.links[client.id] : undefined;
   const back = (
@@ -217,7 +218,7 @@ export function ClientPage({ creating = false }: { creating?: boolean }) {
   return (
     <>
       <PageHeading
-        title={client?.comment || client?.id || "Новый клиент"}
+        title={client ? clientName(client) : "Новый клиент"}
         back={back}
         actions={
           client &&
@@ -236,7 +237,7 @@ export function ClientPage({ creating = false }: { creating?: boolean }) {
                 leftSection={<RotateCcw size={16} />}
                 onClick={() => setRestore((value) => !value)}
               >
-                Восстановить настройки
+                Восстановить настройки клиента…
               </Button>
             </>
           )
@@ -255,7 +256,7 @@ export function ClientPage({ creating = false }: { creating?: boolean }) {
               leftSection={<Trash2 size={16} />}
               onClick={() =>
                 stage(
-                  { kind: "delete-client", key: client.id },
+                  { kind: "delete-client", id: client.id },
                   "Подготовить удаление клиента?",
                   "Ссылки подписок клиента перестанут работать. Ранее выданные ключи могут остаться действующими на узлах, а бот может повторно создать клиента по текущим правилам.",
                 )
@@ -280,10 +281,10 @@ function ClientForm({
   selection,
 }: {
   client?: Client;
-  selection: ReturnType<typeof useSubscriptionType>;
+  selection: ReturnType<typeof useSubscriptionProfile>;
 }) {
   const { state, live, preview, stage } = useAdmin();
-  const { type, typeId, path } = selection;
+  const { type, profileId, path } = selection;
   const navigate = useNavigate();
   const creation = useCreation("client", client?.id);
   const initial: ClientEdits = {
@@ -291,54 +292,46 @@ function ClientForm({
     subscriptionInbounds: client?.subscriptionInbounds ?? {},
   };
   const catalog = inboundOptions(state.config);
-  const [requestId] = useState(() => crypto.randomUUID());
   const key = client
-    ? changeKey(creation ?? { kind: "client", key: client.id })
+    ? entityChangeKey("client", client.id)
     : "create/client";
 
-  function asChange(edits: Partial<ClientEdits>): Change {
-    if (creation) {
-      const created = creation.data as Partial<ClientEdits> | undefined;
-      return {
-        ...creation,
-        data: {
-          ...created,
-          ...edits,
-          ...(edits.subscriptionInbounds && {
-            subscriptionInbounds: {
-              ...created?.subscriptionInbounds,
-              ...edits.subscriptionInbounds,
-            },
-          }),
-        },
-      };
-    }
+  function patch(edits: ClientData): ClientData {
     return {
-      kind: "client",
-      key: client?.id,
-      requestId: client ? undefined : requestId,
-      data: edits,
+      ...creation?.data,
+      ...edits,
+      ...(edits.subscriptionInbounds && {
+        subscriptionInbounds: {
+          ...creation?.data.subscriptionInbounds,
+          ...edits.subscriptionInbounds,
+        },
+      }),
     };
   }
 
   const form = useDraftForm(key, initial, (_value, edits) => {
-    return client
-      ? { change: asChange(edits) }
-      : { issue: "Добавьте нового клиента в черновик." };
+    if (!client) return { issue: "Добавьте нового клиента в черновик." };
+    const change: EntityChange<"client"> = {
+      kind: creation ? "create-client" : "client",
+      id: client.id,
+      data: patch(edits),
+    };
+    return { change };
   });
   const useProjection = preview && client;
   const comment = useProjection ? initial.comment : form.value.comment;
   const assignments = useProjection
     ? initial.subscriptionInbounds
     : { ...initial.subscriptionInbounds, ...form.edits.subscriptionInbounds };
-  const url = client && subscriptionTypeValue(live.links[client.id], typeId);
+  const url = client && profileValue(live.links[client.id], profileId);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (client) return;
-    stage(asChange(form.edits));
+    const id = crypto.randomUUID();
+    stage({ kind: "create-client", id, data: patch(form.edits) });
     form.reset();
-    navigate(path(`/clients/${clientDraftId(requestId)}`));
+    navigate(path(`/clients/${id}`));
   }
 
   return (
@@ -347,7 +340,7 @@ function ClientForm({
         <Paper withBorder p="md">
           <Stack gap="sm">
             <Textarea
-              label="Комментарий"
+              label="Название клиента"
               placeholder="Например, рабочий ноутбук"
               value={comment}
               onChange={(event) =>
@@ -358,7 +351,7 @@ function ClientForm({
             />
             {client && (
               <Group gap={6}>
-                <CodeTag>{client.id}</CodeTag>
+                {client.xuiEmail && <CodeTag>ID в 3x-ui {client.xuiEmail}</CodeTag>}
                 {client.telegramId && (
                   <CodeTag>Telegram {client.telegramId}</CodeTag>
                 )}
@@ -372,7 +365,7 @@ function ClientForm({
               <Title order={2} size="h4">
                 Подписка
               </Title>
-              <SubscriptionTypeSelect
+              <SubscriptionProfileSelect
                 types={state.config.subscriptionTypes}
                 {...selection}
               />
@@ -380,9 +373,9 @@ function ClientForm({
             {client &&
               (url ? (
                 <PublishedSubscription
-                  key={`published/${live.revision}/${typeId}`}
+                  key={`published/${live.revision}/${profileId}`}
                   clientId={client.id}
-                  typeId={typeId}
+                  profileId={profileId}
                   url={url}
                 />
               ) : (
@@ -391,16 +384,16 @@ function ClientForm({
                 </Text>
               ))}
             <OrderEditor
-              key={typeId}
+              key={profileId}
               title={type.label}
-              value={subscriptionTypeValue(assignments, typeId) ?? null}
-              inherited={type.inboundTags}
+              value={profileValue(assignments, profileId) ?? null}
+              inherited={type.inboundIds}
               catalog={catalog}
-              onChange={(tags) =>
+              onChange={(inboundIds) =>
                 form.update({
                   subscriptionInbounds: {
                     ...form.edits.subscriptionInbounds,
-                    [typeId]: tags,
+                    [profileId]: inboundIds,
                   },
                 })
               }
@@ -429,11 +422,11 @@ function ClientForm({
 
 function PublishedSubscription({
   clientId,
-  typeId,
+  profileId,
   url,
 }: {
   clientId: string;
-  typeId: string;
+  profileId: string;
   url: string;
 }) {
   const { request } = useAdmin();
@@ -452,7 +445,7 @@ function PublishedSubscription({
     setError("");
     setDelivery(undefined);
     try {
-      const params = new URLSearchParams({ typeId });
+      const params = new URLSearchParams({ profileId });
       const result = await request<Delivery>(
         `/clients/${encodeURIComponent(clientId)}/delivery?${params}`,
         undefined,

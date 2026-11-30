@@ -24,8 +24,9 @@ def main() -> None:
     resolved = asyncio.run(service.refresh_all())
 
     print(f"Resolved inbounds cached in {store.data_file}")
-    for name, entries in resolved.items():
-        print(f"  {name}: {len(entries)} inbounds")
+    for source in store.load_feeds():
+        if source.id in resolved:
+            print(f"  {source.name}: {len(resolved[source.id])} inbounds")
 
 
 if __name__ == "__main__":

@@ -87,10 +87,10 @@ class ExternalSubscriptionService:
         body = await self._fetch(subscription.url)
         return build_resolved_inbounds(subscription, parse_subscription_body(body), now=self._now().isoformat())
 
-    async def refresh_selected(self, names: set[str]) -> dict[str, bool]:
+    async def refresh_selected(self, feed_ids: set[str]) -> dict[str, bool]:
         async with self._write_lock:
             sources = await asyncio.to_thread(self._cache.sources)
-            selected = [source for source in sources if source.subscription.name in names]
+            selected = [source for source in sources if source.subscription.id in feed_ids]
             return await self._refresh(selected, self._now())
 
     async def _refresh(
@@ -105,10 +105,10 @@ class ExternalSubscriptionService:
             subscription = source.subscription
             body = bodies.get(subscription.url)
             if body is None:
-                results[subscription.name] = False
+                results[subscription.id] = False
                 continue
             entries = build_resolved_inbounds(subscription, parse_subscription_body(body), now=now_iso)
-            results[subscription.name] = await asyncio.to_thread(self._cache.save, source, entries, refreshed_at=now_dt)
+            results[subscription.id] = await asyncio.to_thread(self._cache.save, source, entries, refreshed_at=now_dt)
         return results
 
     async def _fetch_bodies(self, urls: set[str]) -> dict[str, str | None]:

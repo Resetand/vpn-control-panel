@@ -6,16 +6,14 @@ from vpn_control_plane.data.models import (
     ExternalCatalogInbound,
     ExternalInboundRecord,
     ExternalSubscriptionRecord,
-    ExternalSubscriptionRef,
     NodeCatalogInbound,
     NodeInboundRecord,
     NodeRecord,
     SubscriptionMetadata,
     SubscriptionType,
     build_inbound_catalog,
-    effective_inbound_tags,
-    parse_external_subscription_ref,
-    provisioned_inbound_tags,
+    effective_inbound_ids,
+    provisioned_inbound_ids,
     subscription_metadata,
 )
 from vpn_control_plane.data.revisions import ConfigurationRevision, ConfigurationSnapshot
@@ -27,7 +25,6 @@ from vpn_control_plane.data.store import (
 from vpn_control_plane.data.subscription_types import (
     ABROAD_SUBSCRIPTION_TYPE,
     DEFAULT_SUBSCRIPTION_TYPE,
-    normalize_subscription_types,
 )
 
 __all__ = [
@@ -42,7 +39,6 @@ __all__ = [
     "ExternalCatalogInbound",
     "ExternalInboundRecord",
     "ExternalSubscriptionRecord",
-    "ExternalSubscriptionRef",
     "NodeCatalogInbound",
     "NodeInboundRecord",
     "NodeRecord",
@@ -52,9 +48,7 @@ __all__ = [
     "SubscriptionMetadata",
     "SubscriptionType",
     "build_inbound_catalog",
-    "effective_inbound_tags",
-    "normalize_subscription_types",
-    "parse_external_subscription_ref",
-    "provisioned_inbound_tags",
+    "effective_inbound_ids",
+    "provisioned_inbound_ids",
     "subscription_metadata",
 ]

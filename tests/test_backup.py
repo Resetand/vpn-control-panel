@@ -9,10 +9,12 @@ import pytest
 from cryptography.fernet import Fernet
 
 import vpn_control_plane.backup.secrets as backup_secrets
+from storage import client_id, profile_id
 from vpn_control_plane.backup import write_encrypted_env_backup
 from vpn_control_plane.backup.data import restore_data_backup, write_data_backup
 from vpn_control_plane.config import Settings
 from vpn_control_plane.data import ControlPlaneStore
+from vpn_control_plane.data.legacy_identity import legacy_entity_id
 from vpn_control_plane.data.tokens import public_subscription_token
 from vpn_control_plane.external_subscriptions.cache import ResolvedExternalInbound, ResolvedInboundsStore
 
@@ -23,7 +25,11 @@ def storage_key() -> str:
 
 
 def subscription_profile(announce: str) -> dict:
-    return {"subscriptionTypes": {"default": {"label": "Основная", "inboundTags": [], "announce": announce}}}
+    return {
+        "subscriptionTypes": {
+            profile_id("default"): {"code": "default", "label": "Основная", "inboundIds": [], "announce": announce}
+        }
+    }
 
 
 def test_sqlite_backup_restores_history_and_operational_credentials(tmp_path: Path, storage_key: str) -> None:
@@ -31,9 +37,16 @@ def test_sqlite_backup_restores_history_and_operational_credentials(tmp_path: Pa
     store = ControlPlaneStore(tmp_path / "source.db", key=storage_key, token_salt=salt)
     configuration = {
         "externalSubscriptions": [
-            {"name": "provider", "url": "https://feed.example.test/s/private", "updateInterval": 60}
+            {
+                "id": legacy_entity_id("subscription_feed", "provider"),
+                "name": "provider",
+                "url": "https://feed.example.test/s/private",
+                "updateInterval": 60,
+            }
         ],
-        "clients": [{"id": "client-1", "subId": "active-key", "legacySubId": "old-key"}],
+        "clients": [
+            {"id": client_id("client-1"), "xuiEmail": "client-1", "subId": "active-key", "legacySubId": "old-key"}
+        ],
     }
     first = store.restore({**configuration, **subscription_profile("Initial")})
     saved = store.restore({**configuration, **subscription_profile("Saved")})
@@ -55,9 +68,9 @@ def test_sqlite_backup_restores_history_and_operational_credentials(tmp_path: Pa
         assert restore_data_backup(settings, stream, offline=True) is None
 
     restored = ControlPlaneStore(target, key=storage_key)
-    assert restored.load_state().subscription_types["default"].announce == "Saved"
+    assert restored.load_state().subscription_types[profile_id("default")].announce == "Saved"
     assert {revision.id for revision in restored.list_revisions()} == {first.id, saved.id}
-    assert ResolvedInboundsStore(restored).load([source.subscription]) == {"provider": connections}
+    assert ResolvedInboundsStore(restored).load([source.subscription]) == {source.id: connections}
     assert restored.subscription("old-key", "default") is not None
     assert restored.subscription(public_subscription_token("active-key", salt), "default") is not None
     assert restored.telegram_token() == "telegram-token"
@@ -88,7 +101,7 @@ def test_wrong_key_leaves_the_existing_database_in_place(tmp_path: Path, storage
     with backup.open("rb") as stream, pytest.raises(ValueError, match="storage key"):
         restore_data_backup(settings, stream, offline=True)
 
-    assert current.load_state().subscription_types["default"].announce == "Keep"
+    assert current.load_state().subscription_types[profile_id("default")].announce == "Keep"
     assert current.list_revisions() == [revision]
 
 
@@ -110,7 +123,7 @@ def test_legacy_archive_restore_creates_revision_and_preserves_credentials(tmp_p
     assert restored == duplicate
     assert restored is not None
     assert restored.actor == "Резервная копия"
-    assert store.load_state().subscription_types["default"].announce == "Recovered"
+    assert store.load_state().subscription_types[profile_id("default")].announce == "Recovered"
     assert store.telegram_token() == "active-token"
     assert store.list_revisions() == [restored, initial]
 
@@ -125,7 +138,7 @@ def test_restore_legacy_json_can_create_the_first_revision(
     revision = restore_data_backup(settings, BytesIO(b'{"subscription":{"announce":"First"}}'))
 
     store = ControlPlaneStore.from_settings(settings)
-    assert store.load_state().subscription_types["default"].announce == "First"
+    assert store.load_state().subscription_types[profile_id("default")].announce == "First"
     assert store.list_revisions() == [revision]
     assert store.telegram_token() == "old-bot-token"
     assert store.authorize_backup("old-backup-token")

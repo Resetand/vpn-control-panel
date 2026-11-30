@@ -42,7 +42,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS client_subscription_key_public
 
 CREATE TABLE IF NOT EXISTS node (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id) = 36),
-    public_id INTEGER NOT NULL UNIQUE CHECK(public_id > 0),
     host TEXT NOT NULL CHECK(length(host) > 0),
     port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
     base_path_ciphertext BLOB NOT NULL,
@@ -64,7 +63,6 @@ CREATE TABLE IF NOT EXISTS subscription_feed (
 
 CREATE TABLE IF NOT EXISTS inbound (
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id) = 36),
-    tag TEXT NOT NULL UNIQUE CHECK(length(tag) > 0),
     label TEXT NOT NULL UNIQUE CHECK(length(label) > 0),
     critical INTEGER NOT NULL CHECK(critical IN (0, 1)),
     outage INTEGER NOT NULL CHECK(outage IN (0, 1))

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   ActionIcon,
   Badge,
@@ -12,7 +12,7 @@ import {
   Text,
   Title,
 } from "@mantine/core";
-import { ChevronDown, ChevronUp, RotateCcw, X } from "lucide-react";
+import { ChevronDown, ChevronUp, History, RotateCcw, X } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useAdmin } from "./admin";
 import { errorMessage, formatDate } from "./api";
@@ -24,13 +24,13 @@ import type {
 import { DiffTable } from "./changes";
 import {
   Empty,
-  inboundOptions,
+  entityNames,
   Notice,
   PageHeading,
-  subscriptionTypeLabels,
+  subscriptionProfileLabels,
 } from "./common";
 
-function useRevisions(filter = "") {
+function useRevisions(filter?: HistoryFilter) {
   const { live, request } = useAdmin();
   const [page, setPage] = useState<
     HistoryPageResponse & { revision: number }
@@ -39,7 +39,8 @@ function useRevisions(filter = "") {
   const [retry, setRetry] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const current = page?.revision === live.revision ? page : undefined;
-  const url = `/history?limit=30${filter}`;
+  const params = new URLSearchParams({ limit: "30", ...filter });
+  const url = `/history?${params}`;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -93,31 +94,56 @@ function useRevisions(filter = "") {
   };
 }
 
+const historyScopes = {
+  clientId: "История клиента",
+  inboundId: "История подключения",
+  nodeId: "История узла",
+  feedId: "История источника",
+  profileId: "История профиля",
+};
+
+type HistoryScope = keyof typeof historyScopes;
+type HistoryFilter = Partial<Record<HistoryScope, string>>;
+
+export function historyFilter(params: URLSearchParams): HistoryFilter {
+  for (const name of Object.keys(historyScopes) as HistoryScope[]) {
+    const id = params.get(name);
+    if (id) return { [name]: id };
+  }
+  return {};
+}
+
+export function HistoryLink({ filter, children }: { filter: HistoryFilter; children: ReactNode }) {
+  return (
+    <Button
+      component={Link}
+      to={`/history?${new URLSearchParams(filter)}`}
+      size="compact-xs"
+      variant="subtle"
+      color="gray"
+      leftSection={<History size={13} />}
+    >
+      {children}
+    </Button>
+  );
+}
+
 export function HistoryPage() {
   const { live, state, stage } = useAdmin();
   const [params] = useSearchParams();
-  const clientId = params.get("clientId");
-  const tag = params.get("tag");
-  const filter = clientId
-    ? `&clientId=${encodeURIComponent(clientId)}`
-    : tag
-      ? `&tag=${encodeURIComponent(tag)}`
-      : "";
+  const filter = historyFilter(params);
+  const { clientId } = filter;
+  const scope = (Object.entries(filter) as [HistoryScope, string][])[0];
   const { entries, error, reload, hasMore, loadingMore, more } =
     useRevisions(filter);
   const [expanded, setExpanded] = useState<number>();
-  const title = clientId
-    ? "История клиента"
-    : tag
-      ? "История подключения"
-      : "История";
-  const description = clientId
-    ? state.config.clients.find((client) => client.id === clientId)?.comment ||
-      clientId
-    : tag
-      ? (inboundOptions(state.config).find((option) => option.value === tag)
-          ?.label ?? tag)
-      : "Изменения конфигурации и восстановление предыдущих версий.";
+  const title = scope ? historyScopes[scope[0]] : "История";
+  const description = scope
+    ? {
+        ...entityNames(state.config),
+        ...subscriptionProfileLabels(state.config.subscriptionTypes),
+      }[scope[1]]
+    : "Изменения конфигурации и восстановление предыдущих версий.";
 
   return (
     <>
@@ -125,9 +151,9 @@ export function HistoryPage() {
         title={title}
         description={description}
         actions={
-          filter && (
+          scope && (
             <Button component={Link} to="/history" variant="default">
-              Все версии
+              История всей конфигурации
             </Button>
           )
         }
@@ -182,12 +208,13 @@ export function HistoryPage() {
                     toggle={() =>
                       setExpanded(open ? undefined : entry.revision)
                     }
+                    filter={filter}
                     restoreLabel={
                       clientId
-                        ? "Восстановить настройки клиента"
-                        : "Восстановить версию"
+                        ? "Восстановить настройки клиента…"
+                        : "Восстановить всю конфигурацию…"
                     }
-                    restore={() =>
+                    restore={!scope || clientId ? () =>
                       stage(
                         {
                           kind: "restore",
@@ -196,11 +223,11 @@ export function HistoryPage() {
                         },
                         clientId
                           ? "Восстановить настройки клиента?"
-                          : `Восстановить версию ${entry.revision}?`,
+                          : `Восстановить всю конфигурацию из версии ${entry.revision}?`,
                         clientId
                           ? undefined
                           : "Снимок целиком станет новой версией. Клиенты и настройки, добавленные после снимка, могут исчезнуть из текущей конфигурации.",
-                      )
+                      ) : undefined
                     }
                   />
                 );
@@ -231,13 +258,15 @@ function HistoryRow({
   toggle,
   restore,
   restoreLabel,
+  filter,
 }: {
   entry: Revision;
   active: boolean;
   expanded: boolean;
   toggle: () => void;
-  restore: () => void;
+  restore?: () => void;
   restoreLabel: string;
+  filter: HistoryFilter;
 }) {
   return (
     <>
@@ -288,8 +317,8 @@ function HistoryRow({
       {expanded && (
         <Table.Tr>
           <Table.Td colSpan={5} className="history-detail">
-            <HistoryDiff revision={entry.revision} />
-            {!active && (
+            <HistoryDiff revision={entry.revision} filter={filter} />
+            {!active && restore && (
               <Group justify="end" mt="sm">
                 <Button
                   variant="default"
@@ -308,14 +337,15 @@ function HistoryRow({
   );
 }
 
-function HistoryDiff({ revision }: { revision: number }) {
+function HistoryDiff({ revision, filter }: { revision: number; filter: HistoryFilter }) {
   const { request, live } = useAdmin();
   const [detail, setDetail] = useState<HistoryDetailResponse>();
   const [error, setError] = useState("");
+  const query = new URLSearchParams(filter).toString();
   useEffect(() => {
     const controller = new AbortController();
     request<HistoryDetailResponse>(
-      `/history/${revision}`,
+      `/history/${revision}${query ? `?${query}` : ""}`,
       undefined,
       controller.signal,
     )
@@ -324,20 +354,15 @@ function HistoryDiff({ revision }: { revision: number }) {
         if (!controller.signal.aborted) setError(errorMessage(failure));
       });
     return () => controller.abort();
-  }, [revision, request]);
+  }, [query, revision, request]);
   if (error) return <Notice>{error}</Notice>;
   if (!detail) return <Loader size="xs" aria-label="Загружаем изменения" />;
   return (
     <DiffTable
       changes={detail.changes}
-      names={Object.fromEntries(
-        inboundOptions(live.config).map((option) => [
-          option.value,
-          option.name,
-        ]),
-      )}
+      names={{ ...entityNames(live.config), ...detail.names }}
       typeLabels={{
-        ...subscriptionTypeLabels(live.config.subscriptionTypes),
+        ...subscriptionProfileLabels(live.config.subscriptionTypes),
         ...detail.typeLabels,
       }}
     />
@@ -352,7 +377,7 @@ export function RestorePicker({
   close: () => void;
 }) {
   const { live, stage } = useAdmin();
-  const { entries, error, reload, hasMore, loadingMore, more } = useRevisions();
+  const { entries, error, reload, hasMore, loadingMore, more } = useRevisions({ clientId });
   const [selected, setSelected] = useState<string | null>(null);
   const available =
     entries?.filter((item) => item.revision !== live.revision) ?? [];

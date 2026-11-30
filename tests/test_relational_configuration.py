@@ -2,11 +2,13 @@ import base64
 import json
 import sqlite3
 from collections.abc import Iterator
-from uuid import UUID
+from uuid import uuid4
 
 import pytest
 
-from vpn_control_plane.data.models import ControlPlaneState, effective_inbound_tags
+from storage import client_id, inbound_id, node_id, profile_id
+from vpn_control_plane.data.legacy_identity import legacy_entity_id
+from vpn_control_plane.data.models import ControlPlaneState, effective_inbound_ids
 from vpn_control_plane.data.relational import (
     create_schema,
     export_rows,
@@ -25,6 +27,10 @@ from vpn_control_plane.data.secrets import Cipher
 from vpn_control_plane.data.tokens import public_subscription_token
 
 SALT = "legacy-public-salt"
+
+
+def feed_id(name: str) -> str:
+    return legacy_entity_id("subscription_feed", name)
 
 
 @pytest.fixture
@@ -47,51 +53,81 @@ def state() -> ControlPlaneState:
         {
             "nodes": [
                 {
-                    "id": 10,
+                    "id": node_id(10),
                     "host": "one.example",
                     "port": 443,
                     "basePath": "protected-panel-location",
                     "apiToken": "private-node-credential",
                     "inbounds": [
-                        {"tag": "one", "label": "One", "xuiInboundId": 2, "critical": True},
-                        {"tag": "also-one", "label": "Alias", "xuiInboundId": 2},
+                        {"id": inbound_id("one"), "label": "One", "xuiInboundId": 2, "critical": True},
+                        {"id": inbound_id("also-one"), "label": "Alias", "xuiInboundId": 2},
                     ],
                 },
                 {
-                    "id": 20,
+                    "id": node_id(20),
                     "host": "two.example",
                     "port": 443,
                     "apiToken": "other-node-credential",
-                    "inbounds": [{"tag": "two", "label": "Two", "xuiInboundId": 1, "outage": True}],
+                    "inbounds": [{"id": inbound_id("two"), "label": "Two", "xuiInboundId": 1, "outage": True}],
                 },
             ],
             "externalInbounds": [
-                {"tag": "static", "label": "Static", "uri": "vless://private-static-share@example.com"},
-                {"tag": "exact", "label": "Exact", "uri": "@selected:primary"},
-                {"tag": "regex", "label": "Regex", "uri": "@other:~^edge"},
+                {"id": inbound_id("static"), "label": "Static", "uri": "vless://private-static-share@example.com"},
+                {
+                    "id": inbound_id("exact"),
+                    "label": "Exact",
+                    "feedId": feed_id("selected"),
+                    "selectorKind": "slug",
+                    "selector": "primary",
+                },
+                {
+                    "id": inbound_id("regex"),
+                    "label": "Regex",
+                    "feedId": feed_id("other"),
+                    "selectorKind": "regex",
+                    "selector": "^edge",
+                },
             ],
             "externalSubscriptions": [
-                {"name": "selected", "url": "https://one.example/private-feed-token", "updateInterval": 3},
-                {"name": "other", "url": "https://two.example/other-feed-token", "updateInterval": 7},
+                {
+                    "id": feed_id("selected"),
+                    "name": "selected",
+                    "url": "https://one.example/private-feed-token",
+                    "updateInterval": 3,
+                },
+                {
+                    "id": feed_id("other"),
+                    "name": "other",
+                    "url": "https://two.example/other-feed-token",
+                    "updateInterval": 7,
+                },
             ],
             "clients": [
                 {
-                    "id": "existing-panel-email",
+                    "id": client_id("existing-panel-email"),
+                    "xuiEmail": "existing-panel-email",
                     "telegramId": "1234",
                     "subId": "private-current-client-token",
                     "legacySubId": "private-legacy-client-token",
-                    "subscriptionInbounds": {"empty": [], "override": ["two", "one"]},
+                    "subscriptionInbounds": {
+                        profile_id("empty"): [],
+                        profile_id("override"): [inbound_id("two"), inbound_id("one")],
+                    },
                 },
                 {
-                    "id": "key-from-existing-email",
+                    "id": client_id("key-from-existing-email"),
+                    "xuiEmail": "key-from-existing-email",
+                    "legacySubId": "key-from-existing-email",
                 },
                 {
-                    "id": "email-is-not-a-subscription-key",
+                    "id": client_id("email-is-not-a-subscription-key"),
+                    "xuiEmail": "email-is-not-a-subscription-key",
                     "subId": "replacement-token",
                 },
             ],
             "subscriptionTypes": {
-                "default": {
+                profile_id("default"): {
+                    "code": "default",
                     "label": "Main",
                     "profileTitle": "Main profile",
                     "profileWebPageUrl": "https://example.com/private-profile-token",
@@ -99,10 +135,10 @@ def state() -> ControlPlaneState:
                     "subscriptionUserinfo": "private-profile-userinfo",
                     "routing": "private-happ-routing",
                     "routingEnable": False,
-                    "inboundTags": ["exact", "one", "static", "also-one"],
+                    "inboundIds": [inbound_id(tag) for tag in ("exact", "one", "static", "also-one")],
                 },
-                "empty": {"label": "Empty override", "inboundTags": ["regex"]},
-                "override": {"label": "Personal", "inboundTags": ["regex"]},
+                profile_id("empty"): {"code": "empty", "label": "Empty override", "inboundIds": [inbound_id("regex")]},
+                profile_id("override"): {"code": "override", "label": "Personal", "inboundIds": [inbound_id("regex")]},
             },
         }
     )
@@ -159,11 +195,12 @@ def test_subscription_preserves_each_incoming_token_role(
 
     assert read_subscription(db, primary.id, "default", cipher) is None
     assert read_subscription(db, replacement.id, "default", cipher) is None
-    assert read_subscription(db, fallback.id, "default", cipher) is not None
+    assert read_subscription(db, fallback.id, "default", cipher) is None
+    assert read_subscription(db, fallback.xui_email, "default", cipher) is not None
     unknown = read_subscription(db, primary.effective_sub_id, "unknown-type", cipher)
     assert unknown is not None
     view, _ = unknown
-    assert "unknown-type" not in view.subscription_types
+    assert not view.subscription_types
     assert type(view).model_validate(view.model_dump(by_alias=True)) == view
 
 
@@ -171,23 +208,25 @@ def test_subscription_reads_only_selected_sources_and_keeps_explicit_empty_overr
     db: sqlite3.Connection, cipher: Cipher, state: ControlPlaneState
 ) -> None:
     write_state(db, state, cipher, SALT)
-    db.execute("UPDATE node SET api_token_ciphertext = X'00' WHERE public_id = 20")
+    db.execute("UPDATE node SET api_token_ciphertext = X'00' WHERE id = ?", (node_id(20),))
     db.execute("UPDATE subscription_feed SET url_ciphertext = X'00' WHERE name = 'other'")
 
     match = read_subscription(db, state.clients[0].effective_sub_id, "default", cipher)
 
     assert match is not None
     selected, client = match
-    assert effective_inbound_tags(selected, client) == ["exact", "one", "static", "also-one"]
-    assert [node.id for node in selected.nodes] == [10]
+    assert effective_inbound_ids(selected, client, profile_id("default")) == [
+        inbound_id(tag) for tag in ("exact", "one", "static", "also-one")
+    ]
+    assert [node.id for node in selected.nodes] == [node_id(10)]
     assert [feed.name for feed in selected.external_subscriptions] == ["selected"]
-    assert list(selected.subscription_types) == ["default"]
+    assert list(selected.subscription_types) == [profile_id("default")]
 
-    empty = read_subscription_for_client(db, client.id, "empty", cipher)
+    empty = read_subscription_for_client(db, client.id, profile_id("empty"), cipher)
     assert empty is not None
     empty_state, empty_client = empty
-    assert empty_client.subscription_inbounds == {"empty": []}
-    assert effective_inbound_tags(empty_state, empty_client, "empty") == []
+    assert empty_client.subscription_inbounds == {profile_id("empty"): []}
+    assert effective_inbound_ids(empty_state, empty_client, profile_id("empty")) == []
     assert not empty_state.nodes
     assert not empty_state.external_inbounds
     assert not empty_state.external_subscriptions
@@ -203,43 +242,60 @@ def test_provisioning_reads_effective_managed_targets_and_preserves_panel_identi
     client, targets = result
 
     assert client == state.clients[0]
-    assert [(node.id, ids) for node, ids in targets] == [(10, [2]), (20, [1])]
+    assert [(node.id, ids) for node, ids in targets] == [(node_id(10), [2]), (node_id(20), [1])]
     assert read_client_for_telegram(db, "1234", cipher) == client
     assert read_client_for_telegram(db, "777", cipher) is None
 
 
-def test_renames_keep_related_ids_and_restore_keeps_existing_snapshot(
+def test_renames_keep_links_and_history_restores_the_same_entities(
     db: sqlite3.Connection, cipher: Cipher, state: ControlPlaneState
 ) -> None:
-    namespace = UUID("59045daf-8180-4653-a3b7-f0432e1f48ec")
-    write_state(db, state, cipher, SALT, identity_namespace=namespace)
+    write_state(db, state, cipher, SALT)
     previous = export_rows(db)
     renamed = read_state(db, cipher)
-    renamed.external_inbounds[1].tag = "renamed"
-    renamed.external_inbounds[1].uri = "@new-feed:primary"
-    renamed.external_subscriptions[0].name = "new-feed"
-    renamed.subscription_types["default"].inbound_tags[0] = "renamed"
+    renamed.external_inbounds[1].label = "Renamed inbound"
+    renamed.external_subscriptions[0].name = "renamed-feed"
+    renamed.clients[1].xui_email = "renamed-panel-email"
+    renamed.subscription_types[profile_id("override")].code = "renamed-profile"
 
-    write_state(
-        db,
-        renamed,
-        cipher,
-        SALT,
-        renames={
-            "inbound": {"renamed": "exact"},
-            "provider": {"new-feed": "selected"},
-        },
-    )
+    write_state(db, renamed, cipher, SALT)
 
+    assert read_state(db, cipher) == renamed
+    selection = read_subscription(db, state.clients[1].xui_email, "renamed-profile", cipher)
+    assert selection is not None
+    assert selection[1].xui_email == "renamed-panel-email"
+    assert selection[0].external_subscriptions == [renamed.external_subscriptions[1]]
+    default_view = read_subscription(db, state.clients[1].xui_email, "default", cipher)
+    assert default_view is not None
+    assert default_view[0].external_subscriptions == [renamed.external_subscriptions[0]]
     current = export_rows(db)
     assert current["inbound_list"] == previous["inbound_list"]
     assert current["inbound_list_item"] == previous["inbound_list_item"]
     assert current["external_inbound"] == previous["external_inbound"]
-    assert read_state(db, cipher) == renamed
 
     import_rows(db, previous)
     assert read_state(db, cipher) == state
     assert export_rows(db) == previous
+
+
+def test_recreated_client_receives_a_new_identity(
+    db: sqlite3.Connection, cipher: Cipher, state: ControlPlaneState
+) -> None:
+    write_state(db, state, cipher, SALT)
+    removed = state.clients.pop(0)
+    write_state(db, state, cipher, SALT)
+    replacement = removed.model_copy(
+        update={"id": str(uuid4()), "sub_id": "a-new-subscription-token", "legacy_sub_id": None}
+    )
+    state.clients.insert(0, replacement)
+
+    write_state(db, state, cipher, SALT)
+
+    assert read_client_targets(db, removed.id, cipher) is None
+    assert read_subscription(db, removed.effective_sub_id, "default", cipher) is None
+    matches = read_subscription(db, replacement.effective_sub_id, "default", cipher)
+    assert matches is not None
+    assert matches[1].id == replacement.id
 
 
 def test_rewriting_same_configuration_keeps_ciphertext(
@@ -257,18 +313,18 @@ def test_catalog_and_feed_readers_return_independent_projections(
     db: sqlite3.Connection, cipher: Cipher, state: ControlPlaneState
 ) -> None:
     write_state(db, state, cipher, SALT)
-    feed_id = next(iter(read_feeds(db, cipher)))
+    selected_feed_id = feed_id("selected")
     db.execute("UPDATE client_subscription_key SET current_ciphertext = X'00' WHERE current_ciphertext IS NOT NULL")
 
     assert read_nodes(db, cipher) == state.nodes
-    assert read_feeds(db, cipher, feed_id=feed_id) == {feed_id: state.external_subscriptions[0]}
-    assert [(entry.tag, entry.node_host, entry.feed_name) for entry in read_inbounds(db)] == [
-        ("one", "one.example", None),
-        ("also-one", "one.example", None),
-        ("two", "two.example", None),
-        ("static", None, None),
-        ("exact", None, "selected"),
-        ("regex", None, "other"),
+    assert read_feeds(db, cipher, feed_id=selected_feed_id) == {selected_feed_id: state.external_subscriptions[0]}
+    assert [(entry.id, entry.node_host, entry.feed_id) for entry in read_inbounds(db)] == [
+        (inbound_id("one"), "one.example", None),
+        (inbound_id("also-one"), "one.example", None),
+        (inbound_id("two"), "two.example", None),
+        (inbound_id("static"), None, None),
+        (inbound_id("exact"), None, feed_id("selected")),
+        (inbound_id("regex"), None, feed_id("other")),
     ]
 
 

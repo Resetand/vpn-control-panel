@@ -54,11 +54,11 @@ When changing `src/vpn_control_plane/xui/`, use the [upstream OpenAPI schema](ht
 
 ## Core domain concepts
 
-**Nodes and inbounds.** A *node* is a 3x-ui panel instance. Each node has one or more *inbounds* — VPN entry points (e.g., VLESS over TCP). Every inbound — whether on a node or a static external URI — has a unique short *tag*. Tags are the routing unit for both provisioning and subscription delivery.
+**Nodes and inbounds.** A node represents a 3x-ui panel. Nodes, inbounds, feeds, subscription profiles and clients have stable UUIDs. Use these UUIDs for admin operations, assignments and record history. A managed inbound stores the numeric inbound ID assigned by its panel.
 
-**Clients.** A *client* is a provisioned VPN user. Each configured subscription type has its own ordered list of tags. Clients use that list or an override for the same type. An explicitly empty override produces an empty subscription. A client's subscription URL resolves to a bundle of connection links — one per allowed inbound.
+**Clients and profiles.** A profile owns an ordered list of inbound UUIDs. A client can inherit the list or override it, including with an empty list. Public subscription URLs use a client token and a profile code. Provisioning addresses the panel client by its separate 3x-ui email.
 
-**External inbounds.** Static URIs (e.g., WireGuard configs) can be declared alongside node inbounds. Same tag-based routing, served as static links.
+**External inbounds.** An external inbound has a fixed URI or selects an entry in a feed by the feed UUID and a slug or regular expression.
 
 ## Key invariants
 

@@ -1,4 +1,5 @@
 import {
+  Group,
   NumberInput,
   Paper,
   SimpleGrid,
@@ -8,14 +9,15 @@ import {
   Textarea,
   Title,
 } from "@mantine/core";
+import { HistoryLink } from "./history";
 import { useAdmin, useDraftForm } from "./admin";
-import { subscriptionTypeValue, type SubscriptionType } from "./api";
+import { profileValue, type SubscriptionType } from "./api";
 import {
   inboundOptions,
   OrderEditor,
   PageHeading,
-  SubscriptionTypeSelect,
-  useSubscriptionType,
+  SubscriptionProfileSelect,
+  useSubscriptionProfile,
 } from "./common";
 
 const fields = {
@@ -27,7 +29,7 @@ const fields = {
 } as const;
 
 type SubscriptionTypeEdits = Partial<
-  Omit<SubscriptionType, "label" | "profileUpdateInterval">
+  Omit<SubscriptionType, "code" | "label" | "profileUpdateInterval">
 > & {
   profileUpdateInterval?: number | string | null;
 };
@@ -35,8 +37,8 @@ type SubscriptionTypeEdits = Partial<
 export function SettingsPage() {
   const { state, live, preview } = useAdmin();
   const { subscriptionTypes } = state.config;
-  const selection = useSubscriptionType(subscriptionTypes);
-  const { type, typeId } = selection;
+  const selection = useSubscriptionProfile(subscriptionTypes);
+  const { type, profileId } = selection;
   const catalog = inboundOptions(state.config);
   const initial: { subscriptionTypes: Record<string, SubscriptionTypeEdits> } =
     { subscriptionTypes: {} };
@@ -53,9 +55,13 @@ export function SettingsPage() {
       }
       // Clearing the rules clears their policy on save. Keep an explicit switch edit in the draft so typing the rules back preserves it.
       const changes = Object.fromEntries(
-        Object.entries(edits).map(([id, edit]) => [
+        Object.entries(edits).map(([id, { profileUpdateInterval, ...edit }]) => [
           id,
-          edit.routing === null ? { ...edit, routingEnable: null } : edit,
+          {
+            ...edit,
+            ...(typeof profileUpdateInterval !== "string" && { profileUpdateInterval }),
+            ...(edit.routing === null && { routingEnable: null }),
+          },
         ]),
       );
       return {
@@ -64,20 +70,20 @@ export function SettingsPage() {
     },
   );
 
-  const selectedEdits = subscriptionTypeValue(form.edits.subscriptionTypes, typeId);
+  const selectedEdits = profileValue(form.edits.subscriptionTypes, profileId);
   // A deletion in the same draft can rewrite an explicitly edited list.
   const profile = preview && !form.issue ? type : { ...type, ...selectedEdits };
   // While re-entered rules await a preview, the previous preview may still show the cleared policy.
   const publishedPolicy =
     !preview && !type.routing
-      ? subscriptionTypeValue(live.config.subscriptionTypes, typeId)?.routingEnable
+      ? profileValue(live.config.subscriptionTypes, profileId)?.routingEnable
       : undefined;
 
   function updateType(edits: SubscriptionTypeEdits) {
     form.update({
       subscriptionTypes: {
         ...form.edits.subscriptionTypes,
-        [typeId]: { ...selectedEdits, ...edits },
+        [profileId]: { ...selectedEdits, ...edits },
       },
     });
   }
@@ -85,9 +91,12 @@ export function SettingsPage() {
   return (
     <>
       <PageHeading
-        title="Подписки"
+        title="Профили подписок"
         actions={
-          <SubscriptionTypeSelect types={subscriptionTypes} {...selection} />
+          <Group gap="sm">
+            <HistoryLink filter={{ profileId }}>История профиля</HistoryLink>
+            <SubscriptionProfileSelect types={subscriptionTypes} {...selection} />
+          </Group>
         }
       />
       <Paper
@@ -101,12 +110,12 @@ export function SettingsPage() {
             Профиль подписки
           </Title>
           <OrderEditor
-            key={typeId}
+            key={profileId}
             title={type.label}
-            value={profile.inboundTags}
+            value={profile.inboundIds}
             catalog={catalog}
-            onChange={(inboundTags) =>
-              updateType({ inboundTags: inboundTags ?? [] })
+            onChange={(inboundIds) =>
+              updateType({ inboundIds: inboundIds ?? [] })
             }
           />
           <Textarea

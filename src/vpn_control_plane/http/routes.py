@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Annotated
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, RedirectResponse
 from starlette.background import BackgroundTask
 
@@ -46,8 +47,8 @@ def create_router(
     def catalog_metrics() -> Response:
         return Response(render_inbound_info(store.load_inbounds()), media_type=CATALOG_METRICS_CONTENT_TYPE)
 
-    async def respond(request: Request, sub_id: str, accept: str | None, *, type_id: str) -> Response:
-        built_subscription = await _build_subscription_or_404(service, sub_id, type_id=type_id)
+    async def respond(request: Request, sub_id: str, accept: str | None, *, profile_code: str) -> Response:
+        built_subscription = await _build_subscription_or_404(service, sub_id, profile_code=profile_code)
         should_update_url = _should_update_subscription_url(
             request.url.path,
             sub_id,
@@ -70,16 +71,16 @@ def create_router(
         request: Request,
         sub_id: str,
         accept: str | None = Header(default=None),
-        typeId: str = DEFAULT_SUBSCRIPTION_TYPE,
+        profile_code: Annotated[str, Query(alias="typeId")] = DEFAULT_SUBSCRIPTION_TYPE,
     ) -> Response:
-        return await respond(request, sub_id, accept, type_id=typeId)
+        return await respond(request, sub_id, accept, profile_code=profile_code)
 
     async def abroad_subscription(
         request: Request,
         sub_id: str,
         accept: str | None = Header(default=None),
     ) -> Response:
-        return await respond(request, sub_id, accept, type_id=ABROAD_SUBSCRIPTION_TYPE)
+        return await respond(request, sub_id, accept, profile_code=ABROAD_SUBSCRIPTION_TYPE)
 
     routes = _subscription_routes(settings)
     # Abroad routes go first: the catch-all {sub_id:path} would otherwise take "abroad/<token>" as a sub_id.
@@ -126,10 +127,10 @@ async def _build_subscription_or_404(
     subscription_service: SubscriptionService,
     sub_id: str,
     *,
-    type_id: str,
+    profile_code: str,
 ) -> BuiltSubscription:
     try:
-        return await subscription_service.build(sub_id, type_id=type_id)
+        return await subscription_service.build(sub_id, profile_code=profile_code)
     except (UnknownSubscriptionClientError, UnknownSubscriptionTypeError) as exc:
         raise HTTPException(status_code=404, detail="subscription not found") from exc
 

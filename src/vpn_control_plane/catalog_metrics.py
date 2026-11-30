@@ -20,7 +20,7 @@ def render_inbound_info(inbounds: Iterable[InboundInfo]) -> str:
     ]
     for inbound in inbounds:
         labels = {
-            "tag": inbound.tag,
+            "inbound_id": inbound.id,
             "name": inbound.label,
             "node": inbound.node_host or "",
             "provider": inbound.feed_name or "",

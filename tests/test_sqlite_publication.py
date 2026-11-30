@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -14,7 +15,7 @@ def test_two_writers_publish_one_snapshot_and_application(tmp_path: Path) -> Non
     def publish(label: str) -> bool:
         raw = store.read_revision(base.revision.id)
         assert raw
-        raw.raw["subscriptionTypes"]["default"]["label"] = label
+        next(iter(raw.raw["subscriptionTypes"].values()))["label"] = label
         try:
             store.commit(raw.raw, expected_revision=base.revision.id, actor="test", description=label, apply=True)
         except RevisionConflictError:
@@ -25,7 +26,7 @@ def test_two_writers_publish_one_snapshot_and_application(tmp_path: Path) -> Non
         assert sorted(pool.map(publish, ["First", "Second"])) == [False, True]
     latest = store.snapshot()
     assert latest.revision.id == base.revision.id + 1
-    assert latest.raw["subscriptionTypes"]["default"]["label"] == latest.revision.description
+    assert next(iter(latest.raw["subscriptionTypes"].values()))["label"] == latest.revision.description
     assert store.read_application(latest.revision.id) == {"status": "unverified", "results": []}
     same = store.commit(
         latest.raw, expected_revision=latest.revision.id, actor="test", description="repeat", apply=True
@@ -75,14 +76,15 @@ def test_full_restore_recovers_historical_identity_even_if_content_matches(tmp_p
     store = ControlPlaneStore(tmp_path / "control-plane.db")
     store.initialize()
     empty = store.snapshot()
-    raw = {**empty.raw, "externalInbounds": [{"tag": "again", "label": "Again", "uri": "ss://resource"}]}
+    raw = {**empty.raw, "externalInbounds": [{"id": str(uuid4()), "label": "Again", "uri": "ss://resource"}]}
     first = store.commit(raw, expected_revision=empty.revision.id, actor="test", description="add")
     removed = store.commit(empty.raw, expected_revision=first.id, actor="test", description="remove")
-    added = store.commit(raw, expected_revision=removed.id, actor="test", description="recreate")
+    replacement = {**empty.raw, "externalInbounds": [{**raw["externalInbounds"][0], "id": str(uuid4())}]}
+    added = store.commit(replacement, expected_revision=removed.id, actor="test", description="recreate")
 
     def saved_id() -> str:
         with store.connection() as db:
-            return str(db.execute("SELECT id FROM inbound WHERE tag='again'").fetchone()[0])
+            return str(db.execute("SELECT id FROM inbound WHERE label='Again'").fetchone()[0])
 
     new_id = saved_id()
     restored = store.commit(

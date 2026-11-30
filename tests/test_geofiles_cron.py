@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from storage import seed_store
+from storage import node_id, seed_store
 from vpn_control_plane.crons.geofiles import update_geofiles_on_all_nodes
 from vpn_control_plane.data import ControlPlaneStore, NodeRecord
 
@@ -22,8 +22,8 @@ async def test_update_geofiles_on_all_nodes_continues_after_node_failure(tmp_pat
             {"id": 2, "host": "two.example.test", "port": 443, "apiToken": "token-2"},
         ],
     )
-    updated: list[int] = []
-    closed: list[int] = []
+    updated: list[str] = []
+    closed: list[str] = []
 
     class FakeClient:
         def __init__(self, node: NodeRecord) -> None:
@@ -31,7 +31,7 @@ async def test_update_geofiles_on_all_nodes_continues_after_node_failure(tmp_pat
 
         async def update_geofiles(self) -> None:
             updated.append(self.node.id)
-            if self.node.id == 1:
+            if self.node.id == node_id(1):
                 raise RuntimeError("temporary node failure")
 
         async def close(self) -> None:
@@ -39,5 +39,5 @@ async def test_update_geofiles_on_all_nodes_continues_after_node_failure(tmp_pat
 
     await update_geofiles_on_all_nodes(ControlPlaneStore(tmp_path / "control-plane.db"), client_factory=FakeClient)
 
-    assert updated == [1, 2]
-    assert closed == [1, 2]
+    assert updated == [node_id(1), node_id(2)]
+    assert closed == [node_id(1), node_id(2)]
