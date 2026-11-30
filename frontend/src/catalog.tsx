@@ -17,23 +17,25 @@ import {
   Text,
   TextInput,
   Textarea,
+  ThemeIcon,
   Title,
 } from "@mantine/core";
 import {
-  Cable,
   Check,
   ChevronDown,
   CircleAlert,
-  ExternalLink,
   Layers3,
+  Link2,
   Pencil,
   Plus,
   Radio,
+  Rss,
   RotateCw,
   Search,
   Server,
   Trash2,
 } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useAdmin, useCreation, useDraftForm, useOperation } from "./admin";
 import { errorMessage, formatDate, profileValue } from "./api";
@@ -78,9 +80,27 @@ const sections = {
   providers: {
     label: "Внешние источники",
     add: "Добавить источник",
-    icon: ExternalLink,
+    icon: Rss,
   },
 };
+
+const sourcePalette = ["blue", "teal", "grape", "orange", "indigo", "lime", "pink", "cyan"];
+
+function catalogSourceColors(config: ConfigurationView["config"]) {
+  const colors = new Map<string, string>();
+  const used = new Set<string>();
+  const ids = [...config.nodes, ...config.externalSubscriptions].map(({ id }) => id).sort();
+  // Resolve palette collisions in UUID order so renames and catalog filters keep the same colors.
+  for (const id of ids) {
+    if (used.size === sourcePalette.length) used.clear();
+    let index = parseInt(id.slice(-8), 16) % sourcePalette.length;
+    while (used.has(sourcePalette[index])) index = (index + 1) % sourcePalette.length;
+    const color = sourcePalette[index];
+    colors.set(id, color);
+    used.add(color);
+  }
+  return colors;
+}
 
 function catalogInbounds(state: ConfigurationView): CatalogInbound[] {
   return [
@@ -108,6 +128,7 @@ export function CatalogPage() {
   const section: CatalogSection =
     tab === "nodes" || tab === "providers" ? tab : "inbounds";
   const inbounds = catalogInbounds(state);
+  const sourceColors = catalogSourceColors(state.config);
   const query = search.trim().toLocaleLowerCase("ru");
   const contains = (...items: string[]) =>
     items.some((value) => value.toLocaleLowerCase("ru").includes(query));
@@ -240,6 +261,7 @@ export function CatalogPage() {
                 <InboundRow
                   key={inbound.record.id}
                   value={inbound}
+                  sourceColors={sourceColors}
                   edit={() => edit({ section, id: inbound.record.id })}
                   remove={() =>
                     edit({ section, id: inbound.record.id, removing: true })
@@ -255,7 +277,8 @@ export function CatalogPage() {
               .map((node) => (
                 <CatalogRow
                   key={node.id}
-                  symbol={<Server size={18} />}
+                  icon={Server}
+                  color={sourceColors.get(node.id)}
                   title={nodeName(node)}
                   description={
                     <Group gap={6}>
@@ -303,6 +326,7 @@ export function CatalogPage() {
                 <ProviderRow
                   key={provider.id}
                   provider={provider}
+                  color={sourceColors.get(provider.id)}
                   edit={() => edit({ section, id: provider.id })}
                   remove={() =>
                     edit({ section, id: provider.id, removing: true })
@@ -333,20 +357,30 @@ function CatalogList({
 function CatalogRow({
   title,
   description,
-  symbol,
+  icon: Icon,
+  color = "gray",
   actions,
 }: {
   title: string;
   description: ReactNode;
-  symbol: ReactNode;
+  icon: LucideIcon;
+  color?: string;
   actions: ReactNode;
 }) {
   return (
     <div className="catalog-row">
       <div className="catalog-main">
-        <span className="catalog-symbol" aria-hidden="true">
-          {symbol}
-        </span>
+        <ThemeIcon
+          className="catalog-symbol"
+          size={34}
+          radius={7}
+          variant="light"
+          color={color}
+          c={`${color}.8`}
+          aria-hidden="true"
+        >
+          <Icon size={18} />
+        </ThemeIcon>
         <Stack gap={5} className="catalog-content">
           <Text fw={650} className="break-anywhere">
             {title}
@@ -394,10 +428,12 @@ function CatalogActions({
 
 function ProviderRow({
   provider,
+  color,
   edit,
   remove,
 }: {
   provider: Provider;
+  color?: string;
   edit: () => void;
   remove: () => void;
 }) {
@@ -409,7 +445,8 @@ function ProviderRow({
     <div>
       <CatalogRow
         title={provider.name}
-        symbol={<ExternalLink size={18} />}
+        icon={Rss}
+        color={color}
         description={
           <Group gap={7}>
             <Text size="xs" c="dimmed">
@@ -458,10 +495,12 @@ function ProviderRow({
 
 function InboundRow({
   value,
+  sourceColors,
   edit,
   remove,
 }: {
   value: CatalogInbound;
+  sourceColors: ReadonlyMap<string, string>;
   edit: () => void;
   remove: () => void;
 }) {
@@ -469,6 +508,7 @@ function InboundRow({
   const { record, node } = value;
   const [expanded, setExpanded] = useState(false);
   const feedId = "feedId" in record ? record.feedId : undefined;
+  const sourceId = node?.id ?? feedId;
   const provider = state.config.externalSubscriptions.find(({ id }) => id === feedId);
   const match = state.matches[record.id];
   const source = node
@@ -481,32 +521,27 @@ function InboundRow({
     <div>
       <CatalogRow
         title={record.label}
-        symbol={<Cable size={18} />}
+        icon={node ? Server : feedId ? Rss : Link2}
+        color={sourceId && sourceColors.get(sourceId)}
         description={
-          <Stack gap={5}>
-            <Group gap={7}>
-              <Text size="xs" c="dimmed" className="break-anywhere">
-                {source}
-              </Text>
-              {record.critical && (
-                <Badge color="orange" variant="light">
-                  Критичный
-                </Badge>
+          <Group gap={7}>
+            <Text size="xs" c="dimmed" className="break-anywhere">
+              {source}
+              {feedId && (
+                <> · {match?.label ?? <Text span inherit c="orange.9">Совпадение не найдено</Text>}</>
               )}
-              {record.outage && (
-                <Badge color="red" variant="light">
-                  Объявлен недоступным
-                </Badge>
-              )}
-            </Group>
-            {feedId && (
-              <Text size="xs" c={match ? "dimmed" : "orange.9"}>
-                {match
-                  ? `Совпадение: ${match.label}`
-                  : "В сохранённом списке совпадений нет"}
-              </Text>
+            </Text>
+            {record.critical && (
+              <Badge color="orange" variant="light">
+                Критичный
+              </Badge>
             )}
-          </Stack>
+            {record.outage && (
+              <Badge color="red" variant="light">
+                Объявлен недоступным
+              </Badge>
+            )}
+          </Group>
         }
         actions={
           <>

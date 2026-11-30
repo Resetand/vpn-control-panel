@@ -644,6 +644,23 @@ test('provider connections distinguish the feed label from the published name', 
   assert.match(document.body.textContent, /Название у провайдера используется для поиска/);
 });
 
+test('feed connections show the source and match together, including an unresolved selector', async () => {
+  const view = state();
+  view.config.externalSubscriptions = [{ id: feedId, name: 'blanc', updateInterval: 60 }];
+  for (const inbound of view.config.externalInbounds) {
+    Object.assign(inbound, { feedId, selectorKind: 'slug', selector: inbound.label });
+  }
+  view.matches[inboundA] = { label: '🇨🇿 Прага, Чехия, Extra', slug: 'prague' };
+  view.matches[inboundB] = null;
+
+  await render(draftScreen(CatalogPage, view), '/catalog');
+  const tab = document.querySelector('[role="tab"][aria-selected="true"]');
+  const panel = document.getElementById(tab.getAttribute('aria-controls'));
+  const captions = [...panel.querySelectorAll('p')].map(p => p.textContent);
+  assert.ok(captions.includes('blanc · 🇨🇿 Прага, Чехия, Extra'));
+  assert.ok(captions.includes('blanc · Совпадение не найдено'));
+});
+
 test('removing one of two connections leaves the last remove button accessible', async () => {
   const { SortableConnections } = await vite.ssrLoadModule('/src/SortableConnections.tsx');
   function EditableList() {

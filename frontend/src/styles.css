@@ -352,13 +352,7 @@ a:focus-visible,
   min-width: 0;
 }
 .catalog-symbol {
-  display: grid;
-  place-items: center;
-  flex: 0 0 34px;
-  height: 34px;
-  border-radius: 7px;
-  color: var(--accent);
-  background: var(--accent-pale);
+  flex-shrink: 0;
 }
 .catalog-content {
   min-width: 0;
